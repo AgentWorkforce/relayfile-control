@@ -682,7 +682,7 @@ test("an answer for a revoked worker is recorded as blocked and does not poison 
 test("an enrolled worker can advertise its upgraded runtime without re-enrollment", async (t) => {
   const cp = await setup(t);
   await cp.database.query(
-    "UPDATE selfhost_workers SET host_info='{}' WHERE id=$1",
+    "UPDATE selfhost_workers SET host_info='{\"flowRuntimeV2\":\"true\"}' WHERE id=$1",
     [cp.workerId],
   );
   assert.equal((await cp.create()).status, 201);
