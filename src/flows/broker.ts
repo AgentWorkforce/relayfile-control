@@ -184,6 +184,17 @@ function seamCaller(options: HttpSeamOptions) {
   };
 }
 
+/** Provider authority is verified by relay-control on every operation. */
+export type FlowProviderClient = (action: "repository/admit" | "repository/credential" | "repository/gitlab" | "slack" | "slack/workspace" | "membership", body: unknown) => Promise<unknown>;
+export class FlowProviderUnavailable extends BrokerUnavailable {}
+export function httpFlowProviderClient(options: HttpSeamOptions): FlowProviderClient {
+  const call = seamCaller(options);
+  return async (action, body) => {
+    try { return (await call("POST", `/internal/v1/flows/credentials/${action}`, body)).body; }
+    catch (error) { if (error instanceof BrokerUnavailable) throw new FlowProviderUnavailable("Provider broker unavailable"); throw error; }
+  };
+}
+
 export function httpCliCredentialBroker(options: HttpSeamOptions): CliCredentialBroker {
   const call = seamCaller(options);
   const paths = options.paths ?? BROKER_PATHS;

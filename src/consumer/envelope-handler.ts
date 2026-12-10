@@ -25,6 +25,7 @@ export class RetryableHandlerError extends Error {
 }
 
 export type HandlerContext = {
+  onSlackEvent?: (input: { workspaceId: string; connectionId: string | null; payload: unknown }) => Promise<void>;
   db: Db;
   config: Config;
   logger: Logger;
@@ -150,6 +151,9 @@ export const forwardEnvelope: EnvelopeHandler = async (row, ctx) => {
   try {
     const readStarted = Date.now();
     const payload = await readPayload(ctx.db, row, ctx.config.PAYLOAD_READ_TIMEOUT_MS);
+    if (providerFamily(row.provider) === "slack" && ctx.onSlackEvent) {
+      await ctx.onSlackEvent({ workspaceId, connectionId: row.connection_id, payload });
+    }
     const payloadReadMs = Date.now() - readStarted;
     const body = buildEnvelopeBody(row, workspaceId, payload);
     const started = Date.now();

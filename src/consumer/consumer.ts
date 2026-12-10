@@ -30,6 +30,7 @@ export type ConsumerDeps = {
   cooldowns: CooldownStore;
   relayfile: RelayfileClient | null;
   handler?: EnvelopeHandler;
+  onSlackEvent?: (input: { workspaceId: string; connectionId: string | null; payload: unknown }) => Promise<void>;
   random?: () => number;
   /** Override the deadline table (tests). */
   deadlineMs?: (provider: string) => number;
@@ -147,6 +148,7 @@ export class Consumer {
           relayfile: this.deps.relayfile,
           worker,
           signal: abort.signal,
+          onSlackEvent: this.deps.onSlackEvent,
         }),
         timeout,
       ]);
