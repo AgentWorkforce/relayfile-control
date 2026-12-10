@@ -8,6 +8,7 @@ import {
   FlowsError,
   TERMINAL_RUN_STATUSES,
   type FlowsStore,
+  type WorkAssignmentRecord,
 } from "./store.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -237,6 +238,17 @@ export function createFlowsHandler(deps: {
     const emit = (event: string, data: unknown) => {
       if (!closed) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
+    const emittedAssignments = new Set<string>();
+    const emitAssignment = (assignment: WorkAssignmentRecord) => {
+      if (closed || emittedAssignments.has(assignment.runId)) return;
+      emit("assignment", assignment);
+      emittedAssignments.add(assignment.runId);
+      // One active assignment per worker; bound completed-history memory on long streams.
+      if (emittedAssignments.size > 1000) {
+        const oldest = emittedAssignments.values().next().value;
+        if (oldest) emittedAssignments.delete(oldest);
+      }
+    };
     const unsubscribe = store.onWork(() => wake?.());
     try {
       emit("ping", {});
@@ -249,7 +261,7 @@ export function createFlowsHandler(deps: {
         }
         await maintain();
         if (Date.now() - lastRedelivery >= config.queuePollMs) {
-          for (const pending of await store.unackedAssignments(worker.id)) emit("assignment", pending);
+          for (const pending of await store.unackedAssignments(worker.id)) emitAssignment(pending);
           lastRedelivery = Date.now();
         }
         if (closed) break;
@@ -264,7 +276,7 @@ export function createFlowsHandler(deps: {
           });
         }
         if (assignment) {
-          emit("assignment", assignment);
+          emitAssignment(assignment);
           continue;
         }
         if (Date.now() - lastPing >= config.queuePingMs) {

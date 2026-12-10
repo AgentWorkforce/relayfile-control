@@ -1489,6 +1489,13 @@ export class FlowsStore {
       this.#workspaceHeldUntil.delete(worker.workspaceId);
     }
     const claimed = await this.database.transaction(async (tx) => {
+      // Serialize capability changes/revocation and claims before assignment locks.
+      const currentWorker = await tx.query(
+        `SELECT id FROM selfhost_workers
+          WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL FOR UPDATE`,
+        [worker.id, worker.workspaceId],
+      );
+      if (!currentWorker.rows.length) return null;
       const busy = await tx.query(
         `SELECT 1 FROM selfhost_work_assignments
           WHERE worker_id = $1 AND status IN ('assigned', 'running') LIMIT 1`,

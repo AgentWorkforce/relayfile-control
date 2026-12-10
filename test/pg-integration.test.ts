@@ -4,6 +4,7 @@
  * Each test gets its own schema, dropped afterwards.
  */
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { describe, it } from "node:test";
 import { Consumer } from "../src/consumer/consumer.ts";
 import type { EnvelopeHandler } from "../src/consumer/envelope-handler.ts";
@@ -12,6 +13,9 @@ import { listMigrations, migrate } from "../src/db/migrate.ts";
 import { StaticEntitlement } from "../src/entitlement/entitlement.ts";
 import { MemoryLogger } from "../src/observability/log.ts";
 import { Metrics } from "../src/observability/metrics.ts";
+import { defaultFlowsConfig } from "../src/flows/config.ts";
+import { flowsDatabase } from "../src/flows/database.ts";
+import { FlowsStore } from "../src/flows/store.ts";
 import { claim } from "../src/queue/claims.ts";
 import { CooldownStore } from "../src/queue/cooldown.ts";
 import { archiveExhausted, preserveDead, replayArchive } from "../src/queue/dlq.ts";
@@ -82,6 +86,95 @@ async function waitFor(cond: () => Promise<boolean>, timeoutMs: number): Promise
 }
 
 describe("real Postgres: claims and queue under concurrency", opts, () => {
+  it(
+    "a claim waits for capability loss and cannot assign from the stale capability",
+    { timeout: 10000 },
+    async (t) => {
+      const { db, drop } = await newRealPg(URL!);
+      t.after(drop);
+      const workerId = randomUUID(),
+        workspaceId = randomUUID(),
+        runId = randomUUID();
+      await db.query(
+        `INSERT INTO selfhost_workers(id,workspace_id,name,display_name,token_hash,host_info)
+      VALUES($1,$2,'race','race',$3,'{"flowRuntimeV2":true}')`,
+        [workerId, workspaceId, `fixture-${workerId}`],
+      );
+      await db.query(
+        `INSERT INTO selfhost_workflow_runs(id,workspace_id,workflow_name,workflow,file_type,workflow_file_name,dispatch_type,runtime_state)
+      VALUES($1,$2,'race','fixture','ts','flow.ts','worker','{}')`,
+        [runId, workspaceId],
+      );
+      await db.query(
+        `INSERT INTO selfhost_work_assignments(id,workspace_id,run_id,queue_deadline)
+      VALUES($1,$2,$3,now()+interval '1 minute')`,
+        [randomUUID(), workspaceId, runId],
+      );
+      const store = new FlowsStore(
+        flowsDatabase(db),
+        { active: { id: "fixture", key: Buffer.alloc(32, 7) } },
+        defaultFlowsConfig(),
+        "https://fixture.test",
+      );
+      let entered!: () => void, release!: () => void;
+      const locked = new Promise<void>((r) => {
+        entered = r;
+      });
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const losing = db.tx(async (tx) => {
+        await tx.query(
+          `UPDATE selfhost_workers SET host_info='{"flowRuntimeV2":false}' WHERE id=$1`,
+          [workerId],
+        );
+        entered();
+        await gate;
+      });
+      await locked;
+      const claiming = store.claimNext({ id: workerId, workspaceId, tags: [] });
+      // Attach the rejection handler before observing the independently blocked session.
+      const result = claiming.then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      );
+      let blocked = false;
+      try {
+        blocked = await waitFor(
+          async () =>
+            (
+              await db.query(`SELECT 1 FROM pg_stat_activity
+        WHERE pid<>pg_backend_pid() AND wait_event_type='Lock'
+          AND query LIKE '%SELECT id FROM selfhost_workers%FOR UPDATE%'`)
+            ).rows.length > 0,
+          5000,
+        );
+      } finally {
+        release();
+        await losing;
+      }
+      const outcome = await result;
+      assert.ok(
+        blocked,
+        "claim waits on the worker row before reading assignment eligibility",
+      );
+      assert.ok(
+        "value" in outcome,
+        "claim does not fail while capability changes",
+      );
+      assert.equal(outcome.value, null);
+      assert.equal(
+        (
+          await db.query(
+            "SELECT status FROM selfhost_work_assignments WHERE run_id=$1",
+            [runId],
+          )
+        ).rows[0]!.status,
+        "queued",
+      );
+    },
+  );
+
   it("concurrent migrators do not race (advisory lock)", async () => {
     const { db, drop } = await newRealPg(URL!, 30, { migrate: false });
     const expected = (await listMigrations()).map((m) => m.version);

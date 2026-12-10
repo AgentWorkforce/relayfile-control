@@ -21,6 +21,7 @@ import {
   ENCRYPTION_KEYRING,
   seedTenant,
   startControlPlane,
+  openQueue,
 } from "./support/flows.ts";
 
 const SOURCE = "export default async function flow() { return 'fixture'; }";
@@ -1032,3 +1033,42 @@ test("capability loss never retires an already acknowledged assignment", async (
     "pending",
   );
 });
+
+test(
+  "deferred redelivery recovers on the same stream without repeating a delivered assignment",
+  { timeout: 10000 },
+  async (t) => {
+    const cp = await setup(t);
+    await cp.flows.touchWorker(cp.workerId, true);
+    const created = await cp.create();
+    assert.ok(await cp.flows.claimNext(cp.worker));
+    const original = cp.flows.unackedAssignments.bind(cp.flows);
+    let polls = 0;
+    let fourth!: () => void;
+    const observed = new Promise<void>((r) => {
+      fourth = r;
+    });
+    cp.flows.unackedAssignments = async (id) => {
+      polls++;
+      if (polls === 1) return [];
+      if (polls === 4) fourth();
+      return original(id);
+    };
+    const queue = openQueue(cp.origin, cp.workerId, cp.workerToken);
+    t.after(() => {
+      queue.close();
+      cp.flows.unackedAssignments = original;
+    });
+    await queue.ready;
+    await queue.next("ping");
+    const assigned = await queue.next("assignment");
+    assert.equal(assigned.data.runId, created.body.runId);
+    await observed;
+    await queue.next("ping"); // Ordered SSE proves earlier polling frames have been received.
+    assert.equal(
+      queue.events.filter((e) => e.event === "assignment").length,
+      0,
+    );
+    queue.close();
+  },
+);
