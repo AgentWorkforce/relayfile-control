@@ -966,3 +966,69 @@ test(
     assert.equal(claims, 0);
   },
 );
+
+test("capability loss retires unacknowledged hosted work and releases the worker for legacy assignments", async (t) => {
+  const cp = await setup(t);
+  await cp.flows.touchWorker(cp.workerId, true); // The real queue refreshes liveness before claiming.
+  const hosted = await cp.create();
+  const assignment = await cp.flows.claimNext(cp.worker);
+  assert.ok(assignment);
+  await cp.api(`/api/v1/workers/${cp.workerId}/heartbeat`, {
+    method: "POST",
+    token: cp.workerToken,
+  });
+  const row = (
+    await cp.database.query(
+      "SELECT status,error,acked_at FROM selfhost_work_assignments WHERE run_id=$1",
+      [hosted.body.runId],
+    )
+  ).rows[0]!;
+  assert.equal(row.status, "failed");
+  assert.equal(row.error, "worker-runtime-unsupported");
+  assert.equal(row.acked_at, null);
+  const run = await cp.flows.getRun(cp.tenant.workspaceId, hosted.body.runId);
+  assert.equal(run!.status, "failed");
+  assert.match(run!.summary!, /Upgrade/);
+  assert.equal(
+    (
+      await cp.api(
+        `/api/v1/workers/${cp.workerId}/assignments/${hosted.body.runId}/ack`,
+        { method: "POST", token: cp.workerToken },
+      )
+    ).status,
+    409,
+  );
+  assert.equal((await cp.flows.unackedAssignments(cp.workerId)).length, 0);
+  const legacy = await cp.api("/api/v1/workflows/run", {
+    method: "POST",
+    token: cp.tenant.memberToken,
+    body: { workflow: SOURCE, fileType: "ts" },
+  });
+  assert.equal(legacy.status, 201);
+  assert.equal((await cp.flows.claimNext(cp.worker))!.runId, legacy.body.runId);
+});
+
+test("capability loss never retires an already acknowledged assignment", async (t) => {
+  const cp = await setup(t);
+  await cp.flows.touchWorker(cp.workerId, true); // The real queue refreshes liveness before claiming.
+  const created = await cp.create();
+  assert.ok(await cp.flows.claimNext(cp.worker));
+  await cp.flows.ackAssignment(cp.workerId, created.body.runId);
+  await cp.api(`/api/v1/workers/${cp.workerId}/heartbeat`, {
+    method: "POST",
+    token: cp.workerToken,
+  });
+  const row = (
+    await cp.database.query(
+      "SELECT status,error,acked_at FROM selfhost_work_assignments WHERE run_id=$1",
+      [created.body.runId],
+    )
+  ).rows[0]!;
+  assert.equal(row.status, "assigned");
+  assert.ok(row.acked_at);
+  assert.notEqual(row.error, "worker-runtime-unsupported");
+  assert.equal(
+    (await cp.flows.getRun(cp.tenant.workspaceId, created.body.runId))!.status,
+    "pending",
+  );
+});

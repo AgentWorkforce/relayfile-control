@@ -9,8 +9,7 @@ reaches the configured queue deadline.
 
 An enrolled worker refreshes its capability on authenticated heartbeat using
 `X-Agent-Relay-Flow-Runtime: v2`; upgrades do not require re-enrollment. An absent
-header clears the capability. Queued and unacknowledged v2 assignments are
-withheld after an incompatible worker's heartbeat.
+header clears the capability. Queued v2 work stays ineligible. An assigned v2 run that was never acknowledged is retired with a retryable operator explanation, so it cannot strand the worker's queue; a late acknowledgement is refused. Acknowledged work is preserved because effects may already have started.
 
 Create or invoke a run with `relayflowVersion: "v2"` and, for repository work,
 `repositoryGrant`:

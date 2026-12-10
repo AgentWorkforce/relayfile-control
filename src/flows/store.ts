@@ -663,12 +663,22 @@ export class FlowsStore {
   }
 
   async touchWorker(workerId: string, flowRuntimeV2?: boolean): Promise<void> {
-    await this.database.query(
-      `UPDATE selfhost_workers SET status = 'online', last_seen = now(),
-        host_info=CASE WHEN $2::boolean IS NULL THEN host_info ELSE host_info || jsonb_build_object('flowRuntimeV2',$2::boolean) END
-        WHERE id = $1 AND revoked_at IS NULL`,
-      [workerId, flowRuntimeV2 ?? null],
-    );
+    const touch=async (tx:SqlExecutor)=>tx.query(
+      `UPDATE selfhost_workers SET status='online',last_seen=now(),
+       host_info=CASE WHEN $2::boolean IS NULL THEN host_info ELSE host_info || jsonb_build_object('flowRuntimeV2',$2::boolean) END
+       WHERE id=$1 AND revoked_at IS NULL RETURNING id`,[workerId,flowRuntimeV2??null]);
+    if(flowRuntimeV2!==false){await touch(this.database);return;}
+    await this.database.transaction(async tx=>{
+      // Same worker-first ordering as revocation and human-answer continuation.
+      if(!(await touch(tx)).rows.length)return;
+      const retired=await tx.query<{run_id:string}>(`UPDATE selfhost_work_assignments a
+        SET status='failed',error='worker-runtime-unsupported',completed_at=now()
+        FROM selfhost_workflow_runs r WHERE r.id=a.run_id AND a.worker_id=$1
+          AND a.status='assigned' AND a.acked_at IS NULL AND r.runtime_state IS NOT NULL RETURNING a.run_id`,[workerId]);
+      for(const row of retired.rows) await this.finishRun(tx,row.run_id,"failed",{
+        error:"worker-runtime-unsupported",summary:"The worker lost the required flow runtime before acknowledging this run. Upgrade the worker and retry."});
+    });
+    this.notifyWork();
   }
 
   async isWorkerRevoked(workerId: string): Promise<boolean> {
@@ -1657,6 +1667,7 @@ export class FlowsStore {
       if (row.run_status === "cancelled") {
         throw new FlowsError(409, "run_cancelled", "Run was cancelled");
       }
+      if (row.error === "worker-runtime-unsupported") throw new FlowsError(409,"worker_runtime_unsupported","Assignment retired after worker capability loss");
       if (row.status === "queued" || row.status === "assigned") {
         const updated = await tx.query(
           `UPDATE selfhost_work_assignments
