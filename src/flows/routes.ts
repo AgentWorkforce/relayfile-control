@@ -252,6 +252,7 @@ export function createFlowsHandler(deps: {
           for (const pending of await store.unackedAssignments(worker.id)) emit("assignment", pending);
           lastRedelivery = Date.now();
         }
+        if (closed) break;
         let assignment = null;
         try {
           assignment = await store.claimNext(worker);

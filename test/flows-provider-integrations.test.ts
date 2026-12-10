@@ -682,7 +682,7 @@ test("an answer for a revoked worker is recorded as blocked and does not poison 
 test("an enrolled worker can advertise its upgraded runtime without re-enrollment", async (t) => {
   const cp = await setup(t);
   await cp.database.query(
-    "UPDATE selfhost_workers SET host_info='{\"flowRuntimeV2\":\"true\"}' WHERE id=$1",
+    'UPDATE selfhost_workers SET host_info=\'{"flowRuntimeV2":"true"}\' WHERE id=$1',
     [cp.workerId],
   );
   assert.equal((await cp.create()).status, 201);
@@ -884,3 +884,61 @@ test("invalid GitLab broker bytes are gateway errors and invalid cancellation ID
   });
   assert.equal(cancelled.status, 400);
 });
+
+test("an approval event cannot name a wait absent from its run", async (t) => {
+  const cp = await setup(t);
+  const runId = await cp.park();
+  await assert.rejects(
+    cp.database.query(
+      "INSERT INTO selfhost_flow_approval_events(workspace_id,event_id,run_id,wait_id) VALUES($1,$2,$3,'human-999')",
+      [cp.tenant.workspaceId, "fixture-invalid-wait", runId],
+    ),
+    (error: any) => error.code === "23503",
+  );
+  await cp.integrations.drain();
+  assert.equal(await cp.integrations.ingestSlack(cp.event()), true);
+});
+
+test(
+  "a queue disconnect during redelivery cannot claim new work",
+  { timeout: 10000 },
+  async (t) => {
+    const cp = await setup(t);
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = cp.flows.unackedAssignments.bind(cp.flows);
+    cp.flows.unackedAssignments = async () => {
+      started();
+      await gate;
+      return [];
+    };
+    let claims = 0;
+    const claim = cp.flows.claimNext.bind(cp.flows);
+    cp.flows.claimNext = async (worker) => {
+      claims++;
+      return claim(worker);
+    };
+    t.after(() => {
+      release();
+      cp.flows.unackedAssignments = original;
+      cp.flows.claimNext = claim;
+    });
+    const response = await fetch(
+      `${cp.origin}/api/v1/workers/${cp.workerId}/queue`,
+      { headers: { authorization: `Bearer ${cp.workerToken}` } },
+    );
+    await entered;
+    await response.body!.cancel();
+    // Let the real server receive the socket close before releasing the in-flight DB seam.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(claims, 0);
+  },
+);

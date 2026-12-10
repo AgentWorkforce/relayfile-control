@@ -34,5 +34,8 @@ CREATE TABLE selfhost_flow_approval_events (
   run_id uuid NOT NULL REFERENCES selfhost_workflow_runs(id) ON DELETE CASCADE,
   wait_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY(workspace_id,event_id)
+  PRIMARY KEY(workspace_id,event_id),
+  CONSTRAINT selfhost_flow_approval_events_wait_fk FOREIGN KEY(run_id,wait_id)
+    REFERENCES selfhost_flow_human_waits(run_id,wait_id) ON DELETE CASCADE
 );
+CREATE INDEX selfhost_flow_approval_event_wait_idx ON selfhost_flow_approval_events(run_id,wait_id);
