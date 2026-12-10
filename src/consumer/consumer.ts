@@ -30,7 +30,7 @@ export type ConsumerDeps = {
   cooldowns: CooldownStore;
   relayfile: RelayfileClient | null;
   handler?: EnvelopeHandler;
-  onSlackEvent?: (input: { workspaceId: string; connectionId: string | null; payload: unknown }) => Promise<void>;
+  onSlackEvent?: (input: { workspaceId: string; connectionId: string | null; eventId: string; payload: unknown }) => Promise<void>;
   random?: () => number;
   /** Override the deadline table (tests). */
   deadlineMs?: (provider: string) => number;

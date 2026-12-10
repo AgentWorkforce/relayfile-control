@@ -18,7 +18,9 @@ const uuid = z.uuid();
 const coordinates = z
   .string()
   .max(240)
-  .regex(/^[A-Za-z0-9_-]+(?:[./-][A-Za-z0-9_-]+)*$/);
+  .refine((v) =>
+    v.split(/[./]/).every((part) => /^[A-Za-z0-9_-]+$/.test(part)),
+  );
 const reference = z
   .string()
   .max(200)
@@ -187,7 +189,7 @@ export class FlowProviderIntegrations {
     phase: "launch" | "refresh",
   ) {
     const run = await this.proxyRun(runId, token);
-    const authority = grant.parse(run.repository_authority);
+    const authority = providerParse(grant, run.repository_authority);
     if (
       authority.runId !== runId ||
       authority.workspaceId !== run.workspace_id ||
@@ -230,7 +232,7 @@ export class FlowProviderIntegrations {
     return value;
   }
 
-  private async proxyRun(runId: string, token: string | null): Promise<Run> {
+  async proxyRun(runId: string, token: string | null): Promise<Run> {
     if (!uuid.safeParse(runId).success || !token?.startsWith("sh_fp_"))
       fail("unauthorized", 401);
     const run = await this.run(runId);
@@ -254,7 +256,7 @@ export class FlowProviderIntegrations {
     },
   ) {
     const run = await this.proxyRun(runId, token);
-    const authority = grant.parse(run.repository_authority);
+    const authority = providerParse(grant, run.repository_authority);
     if (
       authority.runId !== runId ||
       authority.workspaceId !== run.workspace_id ||
@@ -394,7 +396,8 @@ export class FlowProviderIntegrations {
         wait.recipient,
       );
       if (!user && !channel) fail("human_recipient_unsupported");
-      target = binding.parse(
+      target = providerParse(
+        binding,
         await this.broker("slack", {
           ...actor,
           action: "resolve",
@@ -408,7 +411,7 @@ export class FlowProviderIntegrations {
       );
       if (!persisted.rows.length) return;
     } else {
-      target = binding.parse(wait.delivery);
+      target = providerParse(binding, wait.delivery);
       const { userId: _recipient, ...providerBinding } = target;
       const found = await this.broker("slack", {
         ...actor,
@@ -419,12 +422,18 @@ export class FlowProviderIntegrations {
       if (!found) fail("approval_delivery_unconfirmed");
       await this.recordDelivery(
         wait,
-        delivery.parse({ ...target, ...object(found) }),
+        providerParse(delivery, { ...target, ...object(found) }),
       );
       return;
     }
     const text = `${target.userId ? `<@${target.userId}> ` : ""}A flow needs your decision:\n> ${escapeSlack(wait.question).replace(/\n/g, "\n> ")}\nReply yes or no here (or react ✅ / ❌).`;
     const { userId: _recipient, ...providerBinding } = target;
+    const active = await this.db.query(
+      `SELECT w.run_id FROM selfhost_flow_human_waits w JOIN selfhost_workflow_runs r ON r.id=w.run_id
+      WHERE w.run_id=$1 AND w.wait_id=$2 AND w.claim=$3 AND w.status='posting' AND r.status='failed' AND r.result->>'completionReason'='needs_human'`,
+      [wait.run_id, wait.wait_id, wait.claim],
+    );
+    if (!active.rows.length) return;
     const posted = await this.broker("slack", {
       ...actor,
       ...providerBinding,
@@ -434,7 +443,7 @@ export class FlowProviderIntegrations {
     });
     await this.recordDelivery(
       wait,
-      delivery.parse({ ...target, ...object(posted) }),
+      providerParse(delivery, { ...target, ...object(posted) }),
     );
   }
 
@@ -508,6 +517,7 @@ export class FlowProviderIntegrations {
   async ingestSlack(input: {
     workspaceId: string;
     connectionId?: string | null;
+    eventId?: string;
     payload: unknown;
   }): Promise<boolean> {
     try {
@@ -516,7 +526,12 @@ export class FlowProviderIntegrations {
       // A stale connection, wrong team or removed actor refuses this answer;
       // it must not poison ordinary Slack envelope projection. Outages still
       // retry the envelope so a valid answer is not lost.
-      if (error instanceof BrokerError && error.status < 500) return false;
+      if (
+        (error instanceof BrokerError ||
+          error instanceof FlowIntegrationError) &&
+        error.status < 500
+      )
+        return false;
       throw error;
     }
   }
@@ -524,6 +539,7 @@ export class FlowProviderIntegrations {
   private async ingestVerifiedSlack(input: {
     workspaceId: string;
     connectionId?: string | null;
+    eventId?: string;
     payload: unknown;
   }): Promise<boolean> {
     const outer = object(input.payload);
@@ -572,7 +588,12 @@ export class FlowProviderIntegrations {
         teamId,
       }),
     );
-    if (typeof mapping.workspaceId !== "string")
+    if (
+      typeof mapping.workspaceId !== "string" ||
+      (uuid.safeParse(input.workspaceId).success &&
+        mapping.workspaceId !== input.workspaceId) ||
+      (input.connectionId && mapping.connectionId !== input.connectionId)
+    )
       fail("slack_workspace_binding_invalid", 502);
     const threadTs = reaction
       ? ts
@@ -599,7 +620,7 @@ export class FlowProviderIntegrations {
       ],
     );
     const matches = candidates.rows.filter((wait) => {
-      const posted = delivery.parse(wait.delivery);
+      const posted = providerParse(delivery, wait.delivery);
       return (
         (!posted.userId || posted.userId === userId) &&
         (threadTs
@@ -655,14 +676,32 @@ export class FlowProviderIntegrations {
       answer,
       answeredBy: `slack:${userId}`,
       sourceTs: ts,
+      // Native Slack event_id is stable across ingress retries and forwarding
+      // surfaces. Fallback covers direct fixtures/native events lacking it.
+      sourceEventId:
+        typeof payload.event_id === "string"
+          ? payload.event_id
+          : (input.eventId ??
+            [
+              teamId,
+              channel,
+              event.type ?? "message",
+              event.event_ts ?? ts,
+              userId,
+              event.reaction ?? "",
+            ].join(":")),
     });
   }
 
   private async answer(
     wait: Wait,
-    answer: Record<string, unknown>,
+    value: Record<string, unknown>,
   ): Promise<boolean> {
+    const { sourceEventId, ...answer } = value;
     return this.db.transaction(async (tx) => {
+      await tx.query("SELECT id FROM selfhost_workers WHERE id=$1 FOR SHARE", [
+        wait.worker_id,
+      ]);
       const run = (
         await tx.query<Run>(
           "SELECT * FROM selfhost_workflow_runs WHERE id=$1 FOR UPDATE",
@@ -682,6 +721,12 @@ export class FlowProviderIntegrations {
         object(run.result).completionReason !== "needs_human"
       )
         return false;
+      const consumed = await tx.query(
+        `INSERT INTO selfhost_flow_approval_events(workspace_id,event_id,run_id,wait_id) VALUES($1,$2,$3,$4)
+        ON CONFLICT(workspace_id,event_id) DO NOTHING RETURNING event_id`,
+        [run.workspace_id, sourceEventId, wait.run_id, wait.wait_id],
+      );
+      if (!consumed.rows.length) return false;
       const worker = (
         await tx.query(
           "SELECT id FROM selfhost_workers WHERE id=$1 AND workspace_id=$2 AND revoked_at IS NULL",
@@ -786,6 +831,7 @@ export class FlowProviderIntegrations {
   }
 
   async cancel(workspaceId: string, runId: string): Promise<boolean> {
+    if (!uuid.safeParse(runId).success) fail("invalid_run_id", 400);
     return this.db.transaction(async (tx) => {
       await tx.query(
         "SELECT id FROM selfhost_workflow_runs WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
@@ -813,12 +859,12 @@ export function parseAnswer(text: string): boolean | undefined {
     .trim()
     .toLowerCase();
   if (
-    /^(yes|y|approve|approved|lgtm)(?:\s|[.!]|$)/.test(clean) ||
+    /^(yes|y|approve|approved|lgtm)[.!]*$/.test(clean) ||
     ["✅", "👍"].includes(clean)
   )
     return true;
   if (
-    /^(no|n|reject|rejected|decline|declined)(?:\s|[.!]|$)/.test(clean) ||
+    /^(no|n|reject|rejected|decline|declined)[.!]*$/.test(clean) ||
     ["❌", "👎"].includes(clean)
   )
     return false;
@@ -831,4 +877,11 @@ function parseReaction(value: string): boolean | undefined {
     return true;
   if (["x", "-1", "thumbsdown"].includes(value)) return false;
   return undefined;
+}
+
+function providerParse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success)
+    throw new FlowProviderUnavailable("provider_response_invalid");
+  return parsed.data;
 }

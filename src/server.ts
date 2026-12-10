@@ -41,8 +41,11 @@ async function main(): Promise<void> {
   const flows = config.FLOWS_ENABLED ? buildFlows(config, db, logger) : null;
   const app = createApp({ config, db, logger, entitlement, ...(flows ? { flows: flows.deps } : {}) });
   flows?.outbox.start();
+  let approvalDrain: Promise<void> | undefined;
   const approvalTimer = flows?.deps.store.providerIntegrations ? setInterval(() => {
-    void flows.deps.store.providerIntegrations!.drain().catch(error => logger.event("flow_approval_retry", { errorName: error instanceof Error ? error.name : "unknown" }));
+    if (!approvalDrain) approvalDrain = flows.deps.store.providerIntegrations!.drain()
+      .catch(error => logger.event("flow_approval_retry", { errorName: error instanceof Error ? error.name : "unknown" }))
+      .finally(() => { approvalDrain = undefined; });
   }, 2000) : null;
   const servers: Server[] = [];
   const listen = (handler: Parameters<typeof createServer>[1], address: string, name: string) => {
@@ -76,6 +79,7 @@ async function main(): Promise<void> {
     await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
     await consumer?.stop();
     await flows?.outbox.stop();
+    await approvalDrain;
     await db.close();
     process.exit(0);
   };

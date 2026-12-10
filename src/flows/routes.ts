@@ -240,7 +240,7 @@ export function createFlowsHandler(deps: {
     const unsubscribe = store.onWork(() => wake?.());
     try {
       emit("ping", {});
-      for (const assignment of await store.unackedAssignments(worker.id)) emit("assignment", assignment);
+      let lastRedelivery = 0;
       let lastPing = Date.now();
       while (!closed) {
         if (await store.isWorkerRevoked(worker.id)) {
@@ -248,6 +248,10 @@ export function createFlowsHandler(deps: {
           break;
         }
         await maintain();
+        if (Date.now() - lastRedelivery >= config.queuePollMs) {
+          for (const pending of await store.unackedAssignments(worker.id)) emit("assignment", pending);
+          lastRedelivery = Date.now();
+        }
         let assignment = null;
         try {
           assignment = await store.claimNext(worker);
@@ -349,10 +353,13 @@ export function createFlowsHandler(deps: {
         const decoded = Buffer.from(request.headers.authorization.slice(6), "base64").toString("utf8");
         const colon = decoded.indexOf(":"); if (colon >= 0) token = decoded.slice(colon + 1);
       }
+      await store.providerIntegrations.proxyRun(params[0]!, token);
       const body = method === "GET" ? undefined : (await rawBody(request, 16 * 1024 * 1024)).toString("base64");
       const result = await store.providerIntegrations.gitlab(params[0]!, token, { method, path: `${params[1]}${url.search}`,
         body, contentType: request.headers["content-type"] });
-      const output = z.object({ status: z.number().int().min(200).max(599), contentType: z.string().max(200), body: z.string().max(45_000_000) }).parse(result);
+      const parsed = z.object({ status: z.number().int().min(200).max(599), contentType: z.string().max(200), body: z.string().max(45_000_000) }).safeParse(result);
+      if (!parsed.success) throw new FlowsError(502, "provider_invalid_response", "Invalid provider response");
+      const output = parsed.data;
       if (/[\r\n]/.test(output.contentType)) throw new FlowsError(502, "provider_invalid_response", "Invalid provider response");
       response.writeHead(output.status, { "content-type": output.contentType, "cache-control": "no-store" });
       response.end(Buffer.from(output.body, "base64")); return true;
@@ -604,6 +611,7 @@ export function createFlowsHandler(deps: {
       const flow = await store.getFlow(access.workspace.id, params[0]!);
       if (!flow) throw new FlowsError(404, "flow_not_found", "Flow not found");
       const body = await jsonBody(request);
+      validateRelayflowVersion(body);
       const runtime = runtimeOf(body);
       const created = await store.createRun({
         workspaceId: access.workspace.id,
@@ -641,7 +649,10 @@ export function createFlowsHandler(deps: {
       const flowId = str(body, "flowId");
       const flow = flowId ? await store.getFlow(access.workspace.id, flowId) : null;
       if (flowId && !flow) throw new FlowsError(404, "flow_not_found", "Flow not found");
+      validateRelayflowVersion(body);
       const resume = str(body, "resume");
+      if (resume && (body.repositoryGrant !== undefined || body.relayflowVersion === "v2"))
+        throw new FlowsError(400, "invalid_request", "Hosted repository runs cannot use a legacy resume selector");
       if (resume) {
         const resumed = await store.resumeRun({
           workspaceId: access.workspace.id,
@@ -952,4 +963,9 @@ export function createFlowsHandler(deps: {
       throw error;
     }
   };
+}
+
+function validateRelayflowVersion(body: Record<string, unknown>): void {
+  if (body.relayflowVersion !== undefined && body.relayflowVersion !== "v1" && body.relayflowVersion !== "v2")
+    throw new FlowsError(400,"invalid_request","Unsupported relayflowVersion");
 }

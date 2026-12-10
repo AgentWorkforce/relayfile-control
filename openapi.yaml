@@ -1224,7 +1224,7 @@ paths:
         '401': { description: Invalid capability or terminal run }
     put:
       operationId: updateRunGitlabProxy
-      security: [{ flowProviderCapability: [] }]
+      security: [{ flowProviderCapability: [] }, { flowProviderGitBasic: [] }]
       description: Approved same-project merge request title, description or close/reopen only.
       requestBody:
         content:
@@ -1521,6 +1521,7 @@ components:
           type: object
           additionalProperties: false
           required: [owner, repo, baseBranch, baseSha, branch]
+          description: Workspace-approved repository and fixed base commit. Destination must start with relayflow/ and differ from baseBranch. Cannot be combined with a code archive or a legacy resume selector. Requires current canonical membership and an owner/admin repository approval; workflow-file permission additionally requires a current owner.
           properties:
             host: { enum: [github, gitlab], default: github }
             owner: { type: string }

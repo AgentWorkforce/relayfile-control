@@ -1449,7 +1449,7 @@ export class FlowsStore {
          JOIN selfhost_workflow_runs r ON r.id = a.run_id
         WHERE a.worker_id = $1 AND a.status = 'assigned' AND a.acked_at IS NULL
           AND r.status = 'pending'
-          AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$1 AND w.host_info->>'flowRuntimeV2'='true'))
+          AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$1 AND w.host_info->'flowRuntimeV2'='true'::jsonb))
         ORDER BY a.assigned_at`,
       [workerId],
     );
@@ -1491,7 +1491,7 @@ export class FlowsStore {
           WHERE a.workspace_id = $1 AND a.status = 'queued' AND a.queue_deadline > now()
             AND (a.worker_id IS NULL OR a.worker_id = $2)
             AND r.status = 'pending'
-            AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$2 AND w.host_info->>'flowRuntimeV2'='true'))
+            AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$2 AND w.host_info->'flowRuntimeV2'='true'::jsonb))
             AND r.requested_tags <@ $3::jsonb
           ORDER BY a.queued_at, a.id
           LIMIT 1

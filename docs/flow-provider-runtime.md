@@ -85,3 +85,7 @@ There is no cross-host journal migration. Losing that volume or an uncertain
 in-flight execution fails closed for operator recovery, rather than replaying
 effects on another host. Do not delete parked journal state during ordinary
 terminal-run cleanup.
+
+Slack event subscriptions must include the message events for each supported conversation type (`message.im`, `message.channels`, `message.groups`) and `reaction_added` for reaction answers. Install the corresponding `im:history`, `channels:history`, `groups:history`, `reactions:read` and read/lookup scopes; the app must be able to see the approval channel. A valid connection alone does not prove channel visibility.
+
+A Slack event is consumed by at most one approval. Only an unqualified yes/no (or the documented approval/rejection reaction) is accepted. Cancellation prevents recording a delivery or accepting an answer; an already in-flight provider send may still appear, but cannot resume a cancelled run.

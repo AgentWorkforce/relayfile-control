@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { httpFlowProviderClient } from "../src/flows/broker.ts";
 import { flowsDatabase } from "../src/flows/database.ts";
-import { FlowProviderIntegrations } from "../src/flows/provider-integrations.ts";
+import {
+  parseAnswer,
+  FlowProviderIntegrations,
+} from "../src/flows/provider-integrations.ts";
 import { upsertBinding } from "../src/bindings/store.ts";
 import { Consumer } from "../src/consumer/consumer.ts";
 import { RelayfileClient } from "../src/relayfile/client.ts";
@@ -56,6 +59,7 @@ async function setup(t: TestContext) {
   let postUncertain = false;
   let resolveRefused = false;
   let invalidCredential = false;
+  let invalidGitlabResponse = false;
   let posts = 0;
   const target = {
     connectionId,
@@ -114,11 +118,15 @@ async function setup(t: TestContext) {
                 },
         );
       if (action === "repository/gitlab")
-        return Response.json({
-          status: 200,
-          contentType: "application/octet-stream",
-          body: Buffer.from("fixture-pack").toString("base64"),
-        });
+        return Response.json(
+          invalidGitlabResponse
+            ? { status: "bad" }
+            : {
+                status: 200,
+                contentType: "application/octet-stream",
+                body: Buffer.from("fixture-pack").toString("base64"),
+              },
+        );
       if (action === "slack/workspace")
         return Response.json({
           workspaceId: tenant.workspaceId,
@@ -277,6 +285,7 @@ async function setup(t: TestContext) {
     tenant,
     calls,
     integrations,
+    client,
     worker,
     workerId,
     workerToken,
@@ -296,6 +305,9 @@ async function setup(t: TestContext) {
       resolveRefused = value;
     },
     posts: () => posts,
+    setInvalidGitlabResponse: () => {
+      invalidGitlabResponse = true;
+    },
     setInvalidCredential: () => {
       invalidCredential = true;
     },
@@ -784,4 +796,91 @@ test("signed Slack ingress reaches the durable answer consumer before Relayfile 
   );
   await consumer.drain();
   assert.equal(fake.requests.length, 1);
+});
+
+test("qualified approval text does not authorize continuation", () => {
+  assert.equal(parseAnswer("yes if tests pass"), undefined);
+  assert.equal(parseAnswer("yes, but wait"), undefined);
+  assert.equal(parseAnswer("<@U0APPROVER> Yes!"), true);
+  assert.equal(parseAnswer("no."), false);
+});
+
+test("one Slack DM event cannot approve a second question delivered after replay", async (t) => {
+  const cp = await setup(t);
+  const first = await cp.park();
+  await cp.integrations.drain();
+  const second = await cp.park(); // Pending delivery must not consume the first answer.
+  const event = cp.event();
+  assert.equal(await cp.integrations.ingestSlack(event), true);
+  await cp.integrations.drain();
+  assert.equal(await cp.integrations.ingestSlack(event), false);
+  assert.equal(
+    (
+      await cp.database.query(
+        "SELECT count(*)::int AS n FROM selfhost_workflow_runs WHERE resumed_from_run_id=$1",
+        [first],
+      )
+    ).rows[0]?.n,
+    1,
+  );
+  assert.equal(
+    (
+      await cp.database.query(
+        "SELECT count(*)::int AS n FROM selfhost_workflow_runs WHERE resumed_from_run_id=$1",
+        [second],
+      )
+    ).rows[0]?.n,
+    0,
+  );
+});
+
+test("unsupported versions and legacy resume mixed with hosted grants are refused", async (t) => {
+  const cp = await setup(t);
+  const headers = { "x-workspace-id": cp.tenant.workspaceId };
+  for (const body of [
+    { relayflowVersion: "v3" },
+    { resume: randomUUID(), relayflowVersion: "v2" },
+    { resume: randomUUID(), repositoryGrant: REPOSITORY },
+  ]) {
+    const result = await cp.api("/api/v1/workflows/run", {
+      method: "POST",
+      headers,
+      token: cp.tenant.memberToken,
+      body: { workflow: SOURCE, fileType: "ts", ...body },
+    });
+    assert.equal(result.status, 400);
+  }
+});
+
+test("competing approval drainers share one durable posting lease", async (t) => {
+  const cp = await setup(t);
+  await cp.park();
+  const other = new FlowProviderIntegrations(
+    flowsDatabase(cp.database),
+    ENCRYPTION_KEYRING,
+    cp.client,
+    60_000,
+  );
+  await Promise.all([cp.integrations.drain(), other.drain()]);
+  assert.equal(cp.posts(), 1);
+});
+
+test("invalid GitLab broker bytes are gateway errors and invalid cancellation IDs are client errors", async (t) => {
+  const cp = await setup(t);
+  const created = await cp.create("gitlab");
+  assert.equal(created.status, 201);
+  const assignment = await cp.flows.claimNext(cp.worker);
+  assert.ok(assignment);
+  const payload = JSON.parse(assignment.workflowRef.value);
+  cp.setInvalidGitlabResponse();
+  const result = await cp.api(
+    `${payload.providerCredential.gitlabPath}/info/refs?service=git-upload-pack`,
+    { token: payload.providerCredential.token },
+  );
+  assert.equal(result.status, 502);
+  const cancelled = await cp.api("/api/v1/workflows/runs/not-a-uuid/cancel", {
+    method: "POST",
+    token: cp.tenant.memberToken,
+  });
+  assert.equal(cancelled.status, 400);
 });

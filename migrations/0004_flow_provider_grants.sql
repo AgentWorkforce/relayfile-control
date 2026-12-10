@@ -25,3 +25,14 @@ CREATE TABLE selfhost_flow_human_waits (
   PRIMARY KEY(run_id,wait_id)
 );
 CREATE INDEX selfhost_flow_human_wait_delivery_idx ON selfhost_flow_human_waits(workspace_id,status);
+
+CREATE INDEX selfhost_flow_human_wait_drain_idx ON selfhost_flow_human_waits(created_at,claim_until)
+  WHERE status IN ('pending','resolving','posting','ambiguous');
+CREATE TABLE selfhost_flow_approval_events (
+  workspace_id uuid NOT NULL,
+  event_id text NOT NULL,
+  run_id uuid NOT NULL REFERENCES selfhost_workflow_runs(id) ON DELETE CASCADE,
+  wait_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id,event_id)
+);
