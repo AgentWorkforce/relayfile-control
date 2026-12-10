@@ -16,7 +16,7 @@ import type {
   RelayfileCredential,
   RelayfileCredentialBroker,
 } from "./broker.ts";
-import { RelaycastBindingRefused, RelaycastCredentialsUnavailable, RelayfileCredentialRefused } from "./broker.ts";
+import { BrokerError, RelaycastBindingRefused, RelaycastCredentialsUnavailable, RelayfileCredentialRefused } from "./broker.ts";
 import type { Introspector } from "./introspection.ts";
 import { KNOWN_ISSUER_REFUSALS, MIN_REMAINING_MS, relayfileOrigin, verifyRelayfileCredential } from "./relayfile-credential.ts";
 import { relayfileMountPaths } from "./relayfile-mount.ts";
@@ -26,6 +26,7 @@ import { enqueueCredentialRevocation } from "./revoke-outbox.ts";
 import { summarizeDefinition, type DeclaredStep } from "./definition.ts";
 import { RunObjectStore } from "./objects.ts";
 import { mergeRunEnvironment, type RuntimeEnvironment } from "./runtime-env.ts";
+import { FlowProviderIntegrations, type RepositoryAuthority } from "./provider-integrations.ts";
 
 export const ENROLLMENT_TOKEN_PREFIX = "sh_wrk_enr_";
 export const WORKER_TOKEN_PREFIX = "sh_wrk_";
@@ -156,6 +157,9 @@ export type RunEvent = {
 };
 
 type CreateRunInput = {
+  organizationId?: string;
+  repositoryGrant?: unknown;
+  relayflowVersion?: "v2";
   workspaceId: string;
   userId: string | null;
   /** Snapshot of the creator's email (relay-control owns users). */
@@ -272,6 +276,7 @@ function snapshotStatus(state: string, completionReason?: string | null): string
 }
 
 export class FlowsStore {
+  providerIntegrations?: FlowProviderIntegrations;
   readonly objects: RunObjectStore;
   /** relay-control's CLI-credential broker (subscription logins), over HTTP. */
   cliCredentials?: CliCredentialBroker;
@@ -657,12 +662,23 @@ export class FlowsStore {
     };
   }
 
-  async touchWorker(workerId: string): Promise<void> {
-    await this.database.query(
-      `UPDATE selfhost_workers SET status = 'online', last_seen = now()
-        WHERE id = $1 AND revoked_at IS NULL`,
-      [workerId],
-    );
+  async touchWorker(workerId: string, flowRuntimeV2?: boolean): Promise<void> {
+    const touch=async (tx:SqlExecutor)=>tx.query(
+      `UPDATE selfhost_workers SET status='online',last_seen=now(),
+       host_info=CASE WHEN $2::boolean IS NULL THEN host_info ELSE host_info || jsonb_build_object('flowRuntimeV2',$2::boolean) END
+       WHERE id=$1 AND revoked_at IS NULL RETURNING id`,[workerId,flowRuntimeV2??null]);
+    if(flowRuntimeV2!==false){await touch(this.database);return;}
+    await this.database.transaction(async tx=>{
+      // Same worker-first ordering as revocation and human-answer continuation.
+      if(!(await touch(tx)).rows.length)return;
+      const retired=await tx.query<{run_id:string}>(`UPDATE selfhost_work_assignments a
+        SET status='failed',error='worker-runtime-unsupported',completed_at=now()
+        FROM selfhost_workflow_runs r WHERE r.id=a.run_id AND a.worker_id=$1
+          AND a.status='assigned' AND a.acked_at IS NULL AND r.runtime_state IS NOT NULL RETURNING a.run_id`,[workerId]);
+      for(const row of retired.rows) await this.finishRun(tx,row.run_id,"failed",{
+        error:"worker-runtime-unsupported",summary:"The worker lost the required flow runtime before acknowledging this run. Upgrade the worker and retry."});
+    });
+    this.notifyWork();
   }
 
   async isWorkerRevoked(workerId: string): Promise<boolean> {
@@ -765,6 +781,18 @@ export class FlowsStore {
       ? workflowFileName(input.workflowFileName.replace(/\.(ya?ml|ts)$/i, ""), input.fileType)
       : workflowFileName(workflowName, input.fileType);
     const runId = randomUUID();
+    let repositoryAuthority: RepositoryAuthority | null = null;
+    const runtimeV2 = input.relayflowVersion === "v2" || input.repositoryGrant !== undefined;
+    if (runtimeV2 && (!input.organizationId || !input.userId || dispatchType !== "worker")) throw new FlowsError(400, "runtime_context_invalid", "Hosted v2 requires a user, organization and registered worker");
+    if (runtimeV2 && (input.codeArchive || input.startFrom || input.previousRunId || input.resumeRunId)) throw new FlowsError(400, "runtime_source_conflict", "Hosted v2 requires a source-bound fresh worker run; human answers resume its journal");
+    if (input.repositoryGrant !== undefined) {
+      if (!this.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker is not configured");
+      for (const key of Object.keys(input.envSecrets ?? {})) if (/^(?:GIT_|GH_|GITHUB_|GITLAB_|WORKFORCE_INTEGRATION_(?:GITHUB|GITLAB)_|RELAYFLOW_|NODE_OPTIONS$|NODE_TLS_|LD_|DYLD_|BASH_ENV$|ENV$|PATH$|HOME$)|(?:^|_)PROXY$/.test(key)) {
+        throw new FlowsError(400, "repository_environment_forbidden", "Repository control variables cannot be supplied as run secrets");
+      }
+      repositoryAuthority = await this.providerIntegrations.admit({ runId, workspaceId: input.workspaceId, organizationId: input.organizationId!, userId: input.userId! }, input.repositoryGrant);
+    }
+    const providerToken = repositoryAuthority ? opaqueToken("sh_fp_") : null;
     const assignmentId = randomUUID();
     const accessToken = dispatchType === "local" ? opaqueToken(RUN_TOKEN_PREFIX) : undefined;
     const callbackToken = dispatchType === "local" ? opaqueToken(CALLBACK_TOKEN_PREFIX) : undefined;
@@ -790,9 +818,9 @@ export class FlowsStore {
             dispatch_type, status, trigger, inputs, env_secrets_ciphertext, code_object_key,
             requested_worker_id, requested_tags, resumed_from_run_id, resume_run_id, start_from,
             previous_run_id, created_by, access_token_hash, callback_token_hash, started_at,
-            created_by_email)
+            created_by_email,organization_id,repository_authority,runtime_state,provider_proxy_hash,provider_proxy_ciphertext)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15::jsonb,
-                 $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
+                 $16, $17, $18, $19, $20, $21, $22, $23, $24,$25,$26::jsonb,$27::jsonb,$28,$29)`,
         [
           runId,
           input.workspaceId,
@@ -820,6 +848,11 @@ export class FlowsStore {
           callbackToken ? hashSecret(callbackToken) : null,
           dispatchType === "local" ? new Date() : null,
           input.userEmail ?? null,
+          input.organizationId ?? null,
+          repositoryAuthority ? JSON.stringify(repositoryAuthority) : null,
+          runtimeV2 ? JSON.stringify({ version: 1, stateRunId: runId }) : null,
+          providerToken ? hashSecret(providerToken) : null,
+          providerToken ? encryptSecret(providerToken, this.keyring.active) : null,
         ],
       );
       if (dispatchType === "worker") {
@@ -1054,6 +1087,7 @@ export class FlowsStore {
   }
 
   async cancelRun(workspaceId: string, runId: string, userEmail?: string): Promise<RunRecord | null> {
+    if (await this.providerIntegrations?.cancel(workspaceId, runId)) return this.getRun(workspaceId, runId);
     const run = await this.getRun(workspaceId, runId);
     if (!run) return null;
     if (TERMINAL_RUN_STATUSES.includes(run.status)) {
@@ -1097,11 +1131,12 @@ export class FlowsStore {
     if (original.dispatchType !== "worker") {
       throw new FlowsError(409, "run_not_resumable", "Locally mirrored runs are resumed from the CLI");
     }
-    const row = await this.database.query<{ workflow: string; env_secrets_ciphertext: string | null; requested_tags: unknown }>(
-      "SELECT workflow, env_secrets_ciphertext, requested_tags FROM selfhost_workflow_runs WHERE id = $1",
+    const row = await this.database.query<{ workflow: string; env_secrets_ciphertext: string | null; requested_tags: unknown; runtime_state: unknown; repository_authority: RepositoryAuthority | null; organization_id: string | null }>(
+      "SELECT workflow, env_secrets_ciphertext, requested_tags,runtime_state,repository_authority,organization_id FROM selfhost_workflow_runs WHERE id = $1",
       [input.runId],
     );
     const source = row.rows[0]!;
+    if (source.runtime_state && input.mode === "resume") throw new FlowsError(409, "hosted_resume_requires_answer", "Answer the hosted human question to resume its journal; retry starts a fresh run");
     const envSecrets = source.env_secrets_ciphertext
       ? JSON.parse(decryptSecret(source.env_secrets_ciphertext, this.keyring)) as Record<string, string>
       : undefined;
@@ -1112,6 +1147,8 @@ export class FlowsStore {
       workspaceId: input.workspaceId,
       userId: input.userId,
       userEmail: input.userEmail,
+      ...(source.runtime_state ? { relayflowVersion: "v2" as const, organizationId: source.organization_id ?? undefined,
+        ...(source.repository_authority ? { repositoryGrant: source.repository_authority.repository } : {}) } : {}),
       flowId: original.flowId,
       workflow: source.workflow,
       fileType: original.fileType,
@@ -1171,17 +1208,26 @@ export class FlowsStore {
       relayfile_credential_id: string | null;
       relayfile_credential_expires_at: Date | string | null;
       relayfile_credential_refusal: unknown;
+      repository_authority: unknown;
+      runtime_state: unknown;
+      provider_proxy_ciphertext: string | null;
+      inputs: unknown;
     }>(
       `SELECT r.id, r.workspace_id, r.workflow, r.file_type, r.workflow_file_name, r.flow_id,
               r.env_secrets_ciphertext, r.code_object_key, r.resume_run_id, r.start_from,
               r.previous_run_id, r.relayfile_credential_ciphertext, r.relayfile_credential_id,
-              r.relayfile_credential_expires_at, r.relayfile_credential_refusal
+              r.relayfile_credential_expires_at, r.relayfile_credential_refusal,
+              r.repository_authority,r.runtime_state,r.provider_proxy_ciphertext,r.inputs
          FROM selfhost_workflow_runs r
         WHERE r.id = $1`,
       [runId],
     );
     const row = result.rows[0];
     if (!row) throw new FlowsError(404, "run_not_found", "Run not found");
+    if (row.runtime_state) {
+      if (!this.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker is not configured");
+      await this.providerIntegrations.verifyMembership(runId);
+    }
     // The workspace's Relaycast binding lives in relay-control. Throws when it
     // is unreachable; the claim is released and retried, as for the runtime
     // environment below.
@@ -1209,6 +1255,12 @@ export class FlowsStore {
       }
     }
     const envSecrets = mergeRunEnvironment(workspaceEnvironment, runSecrets);
+    if (row.repository_authority && envSecrets) {
+      // The repository broker is the only provider authority for these runs.
+      // Workspace integration injection must not smuggle the broad OAuth or
+      // installation credential back into a limited repository assignment.
+      for (const key of Object.keys(envSecrets)) if (/^(?:GIT_|GH_|GITHUB_|GITLAB_|WORKFORCE_INTEGRATION_(?:GITHUB|GITLAB)_)/.test(key)) delete envSecrets[key];
+    }
     // Throws on a relay-control transport failure; the claim is released and retried.
     const relayfile = await this.relayfileCredentialFor(row);
     // A reference, never the auth files: the worker fetches them with its own
@@ -1234,6 +1286,14 @@ export class FlowsStore {
       fileType: row.file_type,
       sourceFileType: row.file_type,
       workflowFileName: row.workflow_file_name,
+      ...(row.inputs === null ? {} : { inputs: row.inputs }),
+      ...(row.runtime_state ? { hostedRuntime: row.runtime_state } : {}),
+      ...(row.repository_authority && row.provider_proxy_ciphertext ? {
+        repository: row.repository_authority,
+        providerCredential: { token: decryptSecret(row.provider_proxy_ciphertext, this.keyring),
+          credentialPath: `/api/v1/workflows/runs/${row.id}/repository/credential`,
+          gitlabPath: `/api/v1/workflows/runs/${row.id}/gitlab` },
+      } : {}),
       ...(envSecrets ? { envSecrets } : {}),
       ...(cliReference
         ? {
@@ -1399,6 +1459,7 @@ export class FlowsStore {
          JOIN selfhost_workflow_runs r ON r.id = a.run_id
         WHERE a.worker_id = $1 AND a.status = 'assigned' AND a.acked_at IS NULL
           AND r.status = 'pending'
+          AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$1 AND w.host_info->'flowRuntimeV2'='true'::jsonb))
         ORDER BY a.assigned_at`,
       [workerId],
     );
@@ -1428,6 +1489,13 @@ export class FlowsStore {
       this.#workspaceHeldUntil.delete(worker.workspaceId);
     }
     const claimed = await this.database.transaction(async (tx) => {
+      // Serialize capability changes/revocation and claims before assignment locks.
+      const currentWorker = await tx.query(
+        `SELECT id FROM selfhost_workers
+          WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL FOR UPDATE`,
+        [worker.id, worker.workspaceId],
+      );
+      if (!currentWorker.rows.length) return null;
       const busy = await tx.query(
         `SELECT 1 FROM selfhost_work_assignments
           WHERE worker_id = $1 AND status IN ('assigned', 'running') LIMIT 1`,
@@ -1440,6 +1508,7 @@ export class FlowsStore {
           WHERE a.workspace_id = $1 AND a.status = 'queued' AND a.queue_deadline > now()
             AND (a.worker_id IS NULL OR a.worker_id = $2)
             AND r.status = 'pending'
+            AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$2 AND w.host_info->'flowRuntimeV2'='true'::jsonb))
             AND r.requested_tags <@ $3::jsonb
           ORDER BY a.queued_at, a.id
           LIMIT 1
@@ -1467,6 +1536,13 @@ export class FlowsStore {
       this.#outageHoldMs.delete(worker.workspaceId);
       return assignment;
     } catch (error) {
+      if (error instanceof BrokerError && ["flow_repository_forbidden", "flow_connection_changed", "workspace_not_found"].includes(error.code)) {
+        await this.database.transaction(async tx => {
+          await tx.query("UPDATE selfhost_work_assignments SET status='failed',completed_at=now(),error=$2 WHERE id=$1 AND status='assigned'", [claimed.id, error.code]);
+          await this.finishRun(tx, String(claimed.run_id), "failed", { error: error.code });
+        });
+        return null;
+      }
       // Release the claim so the run is retried rather than stranded.
       await this.database.query(
         `UPDATE selfhost_work_assignments
@@ -1598,6 +1674,7 @@ export class FlowsStore {
       if (row.run_status === "cancelled") {
         throw new FlowsError(409, "run_cancelled", "Run was cancelled");
       }
+      if (row.error === "worker-runtime-unsupported") throw new FlowsError(409,"worker_runtime_unsupported","Assignment retired after worker capability loss");
       if (row.status === "queued" || row.status === "assigned") {
         const updated = await tx.query(
           `UPDATE selfhost_work_assignments
@@ -1653,6 +1730,9 @@ export class FlowsStore {
         }
         return { ok: true as const, status: "running" as const };
       }
+      const parked = detail.result?.completionReason === "needs_human";
+      const declaredFailure = typeof detail.result?.completionReason === "string" && detail.result.completionReason !== "success";
+      const terminalPhase = declaredFailure ? "failed" : detail.phase;
       const assignmentResult = detail.result ?? {
         ...(detail.exitCode !== undefined ? { exitCode: detail.exitCode } : {}),
         ...(detail.durationMs !== undefined ? { durationMs: detail.durationMs } : {}),
@@ -1662,22 +1742,26 @@ export class FlowsStore {
         `UPDATE selfhost_work_assignments
             SET status = $2, completed_at = now(), result = $3::jsonb, error = $4
           WHERE id = $1`,
-        [row.id, detail.phase, JSON.stringify(assignmentResult), detail.error ?? null],
+        [row.id, terminalPhase, JSON.stringify(assignmentResult), detail.error ?? null],
       );
-      const changed = await this.finishRun(tx, runId, detail.phase, {
+      const changed = await this.finishRun(tx, runId, terminalPhase, {
         error: detail.phase === "failed" ? (detail.error ?? "worker-failed") : null,
         summary: detail.summary ?? null,
         exitCode: detail.exitCode ?? null,
         durationMs: detail.durationMs ?? null,
         result: detail.result ?? null,
       });
+      if (changed && parked) {
+        if (!this.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker is not configured");
+        await this.providerIntegrations.recordWait(tx, runId, workerId, detail.result!);
+      }
       if (!changed) {
         await this.appendEventTx(tx, runId, "worker.reported_after_finish", null, {
           phase: detail.phase,
           ...(detail.exitCode !== undefined ? { exitCode: detail.exitCode } : {}),
         });
       }
-      return { ok: true as const, status: detail.phase };
+      return { ok: true as const, status: terminalPhase };
     });
   }
 

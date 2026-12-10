@@ -2,7 +2,8 @@ import type { FlowsDeps } from "../app.ts";
 import type { Config } from "../config.ts";
 import type { Db } from "../db/db.ts";
 import type { Logger } from "../observability/log.ts";
-import { httpCliCredentialBroker, httpRelaycastCredentialSource, httpRelayfileCredentialBroker } from "./broker.ts";
+import { httpCliCredentialBroker, httpRelaycastCredentialSource, httpRelayfileCredentialBroker, httpFlowProviderClient } from "./broker.ts";
+import { FlowProviderIntegrations } from "./provider-integrations.ts";
 import { loadFlowsConfig } from "./config.ts";
 import type { EncryptionKey, EncryptionKeyring } from "./crypto.ts";
 import { flowsDatabase } from "./database.ts";
@@ -86,6 +87,7 @@ export function buildFlows(config: Config, db: Db, logger: Logger, env: NodeJS.P
   }
   const store = new FlowsStore(flowsDatabase(db), flowsKeyring(config), flowsConfig, relaycastFallback);
   const seam = { baseUrl, secret: brokerSecret };
+  store.providerIntegrations = new FlowProviderIntegrations(flowsDatabase(db), flowsKeyring(config), httpFlowProviderClient(seam), flowsConfig.queueWaitMs);
   store.cliCredentials = httpCliCredentialBroker(seam);
   store.relaycastCredentials = httpRelaycastCredentialSource(seam);
   store.relayfileCredentials = httpRelayfileCredentialBroker(seam);

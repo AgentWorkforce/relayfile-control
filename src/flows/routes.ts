@@ -1,11 +1,14 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { BrokerError } from "./broker.ts";
+import { BrokerError, FlowProviderUnavailable } from "./broker.ts";
+import { z } from "zod";
+import { FlowIntegrationError } from "./provider-integrations.ts";
 import { MAX_OBJECT_BYTES, validateObjectKey } from "./objects.ts";
 import {
   cleanTags,
   FlowsError,
   TERMINAL_RUN_STATUSES,
   type FlowsStore,
+  type WorkAssignmentRecord,
 } from "./store.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -235,10 +238,21 @@ export function createFlowsHandler(deps: {
     const emit = (event: string, data: unknown) => {
       if (!closed) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
+    const emittedAssignments = new Set<string>();
+    const emitAssignment = (assignment: WorkAssignmentRecord) => {
+      if (closed || emittedAssignments.has(assignment.runId)) return;
+      emit("assignment", assignment);
+      emittedAssignments.add(assignment.runId);
+      // One active assignment per worker; bound completed-history memory on long streams.
+      if (emittedAssignments.size > 1000) {
+        const oldest = emittedAssignments.values().next().value;
+        if (oldest) emittedAssignments.delete(oldest);
+      }
+    };
     const unsubscribe = store.onWork(() => wake?.());
     try {
       emit("ping", {});
-      for (const assignment of await store.unackedAssignments(worker.id)) emit("assignment", assignment);
+      let lastRedelivery = 0;
       let lastPing = Date.now();
       while (!closed) {
         if (await store.isWorkerRevoked(worker.id)) {
@@ -246,6 +260,11 @@ export function createFlowsHandler(deps: {
           break;
         }
         await maintain();
+        if (Date.now() - lastRedelivery >= config.queuePollMs) {
+          for (const pending of await store.unackedAssignments(worker.id)) emitAssignment(pending);
+          lastRedelivery = Date.now();
+        }
+        if (closed) break;
         let assignment = null;
         try {
           assignment = await store.claimNext(worker);
@@ -257,7 +276,7 @@ export function createFlowsHandler(deps: {
           });
         }
         if (assignment) {
-          emit("assignment", assignment);
+          emitAssignment(assignment);
           continue;
         }
         if (Date.now() - lastPing >= config.queuePingMs) {
@@ -330,6 +349,34 @@ export function createFlowsHandler(deps: {
   ): Promise<boolean> {
     const method = request.method ?? "GET";
     let params: string[] | null;
+    if ((params = match(path, /^\/api\/v1\/workflows\/runs\/([^/]+)\/repository\/credential$/)) && method === "POST") {
+      if (!store.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker is not configured");
+      const body = await jsonBody(request, 1024);
+      if (body.phase !== "launch" && body.phase !== "refresh") throw new FlowsError(400, "invalid_request", "Invalid credential phase");
+      send(response, 200, await store.providerIntegrations.credential(params[0]!, bearer(request), body.phase));
+      return true;
+    }
+    if ((params = match(path, /^\/api\/v1\/workflows\/runs\/([^/]+)\/gitlab(\/.*)$/)) && ["GET", "POST", "PUT"].includes(method)) {
+      if (!store.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker is not configured");
+      // Git starts without credentials and needs this challenge to invoke askpass.
+      response.setHeader("www-authenticate", 'Basic realm="flow-gitlab"');
+      // Git's askpass uses Basic credentials; the password is only this run's opaque proxy bearer.
+      let token = bearer(request);
+      if (!token && request.headers.authorization?.startsWith("Basic ")) {
+        const decoded = Buffer.from(request.headers.authorization.slice(6), "base64").toString("utf8");
+        const colon = decoded.indexOf(":"); if (colon >= 0) token = decoded.slice(colon + 1);
+      }
+      await store.providerIntegrations.proxyRun(params[0]!, token);
+      const body = method === "GET" ? undefined : (await rawBody(request, 16 * 1024 * 1024)).toString("base64");
+      const result = await store.providerIntegrations.gitlab(params[0]!, token, { method, path: `${params[1]}${url.search}`,
+        body, contentType: request.headers["content-type"] });
+      const parsed = z.object({ status: z.number().int().min(200).max(599), contentType: z.string().max(200), body: z.string().max(45_000_000) }).safeParse(result);
+      if (!parsed.success) throw new FlowsError(502, "provider_invalid_response", "Invalid provider response");
+      const output = parsed.data;
+      if (/[\r\n]/.test(output.contentType)) throw new FlowsError(502, "provider_invalid_response", "Invalid provider response");
+      response.writeHead(output.status, { "content-type": output.contentType, "cache-control": "no-store" });
+      response.end(Buffer.from(output.body, "base64")); return true;
+    }
 
     // ------------------------------------------------ worker protocol
     if (path === "/api/v1/workers/register" && method === "POST") {
@@ -351,7 +398,7 @@ export function createFlowsHandler(deps: {
     if ((params = match(path, /^\/api\/v1\/workers\/([^/]+)\/heartbeat$/)) && method === "POST") {
       const worker = await workerAuth(request, params[0]!);
       await maintain();
-      await store.touchWorker(worker.id);
+      await store.touchWorker(worker.id, request.headers["x-agent-relay-flow-runtime"] === "v2");
       send(response, 200, { ok: true, nextHeartbeatMs: config.heartbeatIntervalMs });
       return true;
     }
@@ -577,6 +624,7 @@ export function createFlowsHandler(deps: {
       const flow = await store.getFlow(access.workspace.id, params[0]!);
       if (!flow) throw new FlowsError(404, "flow_not_found", "Flow not found");
       const body = await jsonBody(request);
+      validateRelayflowVersion(body);
       const runtime = runtimeOf(body);
       const created = await store.createRun({
         workspaceId: access.workspace.id,
@@ -588,6 +636,9 @@ export function createFlowsHandler(deps: {
         workflowName: flow.name,
         trigger: "manual",
         inputs: body.inputs,
+        organizationId: access.workspace.organizationId,
+        repositoryGrant: body.repositoryGrant,
+        ...(body.relayflowVersion === "v2" ? { relayflowVersion: "v2" as const } : {}),
         envSecrets: envSecretsOf(body.envSecrets),
         ...runtime,
       });
@@ -611,7 +662,10 @@ export function createFlowsHandler(deps: {
       const flowId = str(body, "flowId");
       const flow = flowId ? await store.getFlow(access.workspace.id, flowId) : null;
       if (flowId && !flow) throw new FlowsError(404, "flow_not_found", "Flow not found");
+      validateRelayflowVersion(body);
       const resume = str(body, "resume");
+      if (resume && (body.repositoryGrant !== undefined || body.relayflowVersion === "v2"))
+        throw new FlowsError(400, "invalid_request", "Hosted repository runs cannot use a legacy resume selector");
       if (resume) {
         const resumed = await store.resumeRun({
           workspaceId: access.workspace.id,
@@ -634,6 +688,9 @@ export function createFlowsHandler(deps: {
         workflowName: flow?.name ?? str(body, "name", false, 200),
         workflowFileName: str(body, "workflowFileName", false, 200),
         trigger: "api",
+        organizationId: access.workspace.organizationId,
+        repositoryGrant: body.repositoryGrant,
+        ...(body.relayflowVersion === "v2" ? { relayflowVersion: "v2" as const } : {}),
         inputs: body.inputs,
         envSecrets: envSecretsOf(body.envSecrets),
         codeArchive: codeArchiveOf(body),
@@ -723,6 +780,12 @@ export function createFlowsHandler(deps: {
         workflowFileName: run.workflowFileName,
         workflow: await store.getRunSource(access.workspace.id, run.runId),
       });
+      return true;
+    }
+    if ((params = match(path, /^\/api\/v1\/workflows\/runs\/([^/]+)\/human\/retry-delivery$/)) && method === "POST") {
+      const { access } = await runFor(request, params[0]!);
+      if (!store.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker unavailable");
+      send(response, 202, await store.providerIntegrations.retryDelivery(access.workspace.id, params[0]!));
       return true;
     }
     if ((params = match(path, /^\/api\/v1\/workflows\/runs\/([^/]+)\/cancel$/)) && method === "POST") {
@@ -900,15 +963,22 @@ export function createFlowsHandler(deps: {
     try {
       return await handle(request, response, path, url);
     } catch (error) {
-      if (error instanceof FlowsError) {
+      if (error instanceof FlowsError || error instanceof FlowIntegrationError || error instanceof BrokerError || error instanceof z.ZodError || error instanceof FlowProviderUnavailable) {
         if (response.headersSent) {
           response.end();
           return true;
         }
-        send(response, error.status, { error: error.message, code: error.code });
+        if (error instanceof FlowProviderUnavailable) send(response, 503, { error: "Provider broker unavailable", code: "provider_broker_unavailable" });
+        else if (error instanceof z.ZodError) send(response, 400, { error: "Invalid provider request", code: "invalid_request" });
+        else send(response, error.status, { error: error.message, code: error.code });
         return true;
       }
       throw error;
     }
   };
+}
+
+function validateRelayflowVersion(body: Record<string, unknown>): void {
+  if (body.relayflowVersion !== undefined && body.relayflowVersion !== "v1" && body.relayflowVersion !== "v2")
+    throw new FlowsError(400,"invalid_request","Unsupported relayflowVersion");
 }

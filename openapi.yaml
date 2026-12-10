@@ -396,6 +396,11 @@ paths:
   /api/v1/workers/{workerId}/heartbeat:
     parameters:
       - $ref: "#/components/parameters/WorkerId"
+      - in: header
+        name: X-Agent-Relay-Flow-Runtime
+        required: false
+        schema: { const: v2 }
+        description: Current authenticated worker runtime capability; absence clears v2 eligibility, including unacknowledged assignments.
     post:
       tags: [worker-protocol]
       operationId: workerHeartbeat
@@ -1169,8 +1174,87 @@ paths:
         "401": { description: "unauthorized (missing or wrong secret)" }
         "404": { description: "not_found (RELAYFILE_CONTROL_BROKER_SECRET unset, or FLOWS_ENABLED off); the caller treats it as nothing to do" }
         "405": { description: "method_not_allowed" }
+  /api/v1/workflows/runs/{runId}/repository/credential:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    post:
+      operationId: issueRunRepositoryCredential
+      security: [{ flowProviderCapability: [] }]
+      description: Active repository-bound run only. First use always verifies the launch pin. Returns a limited single-repository GitHub token or GitLab proxy marker; never a workspace token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phase]
+              properties:
+                phase: { enum: [launch, refresh] }
+      responses:
+        '200': { description: host, numeric repositoryId and either token/expiresAt or proxy true }
+        '401': { description: Invalid capability or terminal run }
+        '403': { description: Canonical provider or membership refusal }
+        '409': { description: Grant or pinned base changed }
+        '503': { description: Canonical broker unavailable }
+  /api/v1/workflows/runs/{runId}/gitlab/{proxyPath}:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+      - { in: path, name: proxyPath, required: true, schema: { type: string }, description: Git smart HTTP suffix or approved same-project API path; may contain slashes }
+    get:
+      operationId: readRunGitlabProxy
+      security: [{ flowProviderCapability: [] }, { flowProviderGitBasic: [] }]
+      description: Active run only, launch-verified on first use. Project-scoped provider response, no redirects or arbitrary URL.
+      responses:
+        '200': { description: Provider response bytes }
+        '401': { description: Invalid capability or terminal run }
+        '403': { description: Provider or project policy refused }
+    post:
+      operationId: postRunGitlabProxy
+      security: [{ flowProviderCapability: [] }, { flowProviderGitBasic: [] }]
+      description: Git upload/receive-pack or same-project merge-request create. At most 16 MiB request bytes.
+      requestBody:
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Provider response bytes and status }
+        '400': { description: Unsupported operation or cross-project selector }
+        '401': { description: Invalid capability or terminal run }
+    put:
+      operationId: updateRunGitlabProxy
+      security: [{ flowProviderCapability: [] }, { flowProviderGitBasic: [] }]
+      description: Approved same-project merge request title, description or close/reopen only.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Provider response bytes and status }
+        '400': { description: Unsupported operation or cross-project selector }
+        '401': { description: Invalid capability or terminal run }
+  /api/v1/workflows/runs/{runId}/human/retry-delivery:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    post:
+      operationId: retryRunHumanDelivery
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      description: Workspace member may retry a known pre-post failure after fixing its cause. Never resets uncertain or already delivered questions.
+      responses:
+        '202': { description: Delivery queued }
+        '404': { description: Run not in the caller workspace }
+        '409': { description: Delivery is not a known pre-post failure }
 components:
   securitySchemes:
+    flowProviderCapability:
+      type: http
+      scheme: bearer
+      description: Opaque sh_fp_ capability for one active run only; never a workspace token.
+    flowProviderGitBasic:
+      type: http
+      scheme: basic
+      description: Git credential transport; password must be the run's sh_fp_ capability.
     bearerAuth:
       type: http
       scheme: bearer
@@ -1430,6 +1514,22 @@ components:
     RunOptions:
       type: object
       properties:
+        relayflowVersion:
+          const: v2
+          description: Requires a worker advertising flowRuntimeV2 and canonical live membership.
+        repositoryGrant:
+          type: object
+          additionalProperties: false
+          required: [owner, repo, baseBranch, baseSha, branch]
+          description: Workspace-approved repository and fixed base commit. Destination must start with relayflow/ and differ from baseBranch. Cannot be combined with a code archive or a legacy resume selector. Requires current canonical membership and an owner/admin repository approval; workflow-file permission additionally requires a current owner.
+          properties:
+            host: { enum: [github, gitlab], default: github }
+            owner: { type: string }
+            repo: { type: string }
+            baseBranch: { type: string }
+            baseSha: { type: string, pattern: '^[a-f0-9]{40}$' }
+            branch: { type: string, pattern: '^relayflow/' }
+            workflows: { type: boolean, description: Explicit GitHub workflow-file permission; current owner only }
         inputs: {}
         envSecrets:
           type: object

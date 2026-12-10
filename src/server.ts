@@ -41,6 +41,12 @@ async function main(): Promise<void> {
   const flows = config.FLOWS_ENABLED ? buildFlows(config, db, logger) : null;
   const app = createApp({ config, db, logger, entitlement, ...(flows ? { flows: flows.deps } : {}) });
   flows?.outbox.start();
+  let approvalDrain: Promise<void> | undefined;
+  const approvalTimer = flows?.deps.store.providerIntegrations ? setInterval(() => {
+    if (!approvalDrain) approvalDrain = flows.deps.store.providerIntegrations!.drain()
+      .catch(error => logger.event("flow_approval_retry", { errorName: error instanceof Error ? error.name : "unknown" }))
+      .finally(() => { approvalDrain = undefined; });
+  }, 2000) : null;
   const servers: Server[] = [];
   const listen = (handler: Parameters<typeof createServer>[1], address: string, name: string) => {
     const { host, port } = parseListen(address);
@@ -57,7 +63,9 @@ async function main(): Promise<void> {
     // A consumer without the Relayfile secret would claim and dead-letter every envelope.
     if (!config.RELAYFILE_INTERNAL_HMAC_SECRET) throw new Error("RELAYFILE_INTERNAL_HMAC_SECRET is required for ROLE=consumer|all");
     const relayfile = new RelayfileClient({ hmacSecret: config.RELAYFILE_INTERNAL_HMAC_SECRET, retry503: config.RELAYFILE_BACKPRESSURE_RETRY_503 });
-    consumer = new Consumer({ db, config, logger, metrics: app.metrics, entitlement, cooldowns: app.cooldowns, relayfile });
+    consumer = new Consumer({ db, config, logger, metrics: app.metrics, entitlement, cooldowns: app.cooldowns, relayfile,
+      ...(flows?.deps.store.providerIntegrations ? { onSlackEvent: async input => { await flows.deps.store.providerIntegrations!.ingestSlack(input); } } : {}),
+    });
     sweeper = new Sweeper({ db, config, logger, metrics: app.metrics, cooldowns: app.cooldowns, depth: app.depth });
     consumer.start();
     sweeper.start();
@@ -66,10 +74,12 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     logger.event("stopping", { area: "server", signal });
     clearInterval(entitlementTimer);
+    if (approvalTimer) clearInterval(approvalTimer);
     sweeper?.stop();
     await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
     await consumer?.stop();
     await flows?.outbox.stop();
+    await approvalDrain;
     await db.close();
     process.exit(0);
   };

@@ -25,6 +25,7 @@ export class RetryableHandlerError extends Error {
 }
 
 export type HandlerContext = {
+  onSlackEvent?: (input: { workspaceId: string; connectionId: string | null; eventId: string; payload: unknown }) => Promise<void>;
   db: Db;
   config: Config;
   logger: Logger;
@@ -131,7 +132,6 @@ export const forwardEnvelope: EnvelopeHandler = async (row, ctx) => {
   }
 
   const baseUrl = baseUrlFor(binding, ctx.config);
-  if (!baseUrl || !ctx.relayfile) throw new RetryableHandlerError("relayfile_not_configured");
 
   const claimSurface = row.kind === "nango-forward" ? "nango-forward" : null;
   const claimId = claimSurface ? dedupeKey([row.request_id, workspaceId]) : null;
@@ -151,6 +151,10 @@ export const forwardEnvelope: EnvelopeHandler = async (row, ctx) => {
     const readStarted = Date.now();
     const payload = await readPayload(ctx.db, row, ctx.config.PAYLOAD_READ_TIMEOUT_MS);
     const payloadReadMs = Date.now() - readStarted;
+    if (providerFamily(row.provider) === "slack" && ctx.onSlackEvent) {
+      await ctx.onSlackEvent({ workspaceId, connectionId: row.connection_id, eventId: row.request_id, payload });
+    }
+    if (!baseUrl || !ctx.relayfile) throw new RetryableHandlerError("relayfile_not_configured");
     const body = buildEnvelopeBody(row, workspaceId, payload);
     const started = Date.now();
     let result;
