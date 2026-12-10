@@ -7,6 +7,11 @@ normal deployment process. Older workers continue to run legacy assignments;
 they cannot claim these new assignments. A missing capable worker eventually
 reaches the configured queue deadline.
 
+An enrolled worker refreshes its capability on authenticated heartbeat using
+`X-Agent-Relay-Flow-Runtime: v2`; upgrades do not require re-enrollment. An absent
+header clears the capability. Queued and unacknowledged v2 assignments are
+withheld after an incompatible worker's heartbeat.
+
 Create or invoke a run with `relayflowVersion: "v2"` and, for repository work,
 `repositoryGrant`:
 
@@ -55,6 +60,10 @@ DM yes/no is accepted only when exactly one outstanding question matches that
 human and the answer is later than the question. Supported reactions include
 check/cross and thumbs up/down. Bots, edits, wrong teams, changed connections,
 ambiguous DMs and revoked run actors cannot answer.
+
+Answers arriving before a post is confirmed remain in the durable ingress queue
+for retry after reconciliation. Thread binding is matched before limiting
+candidates, and reaction accounts require canonical non-bot user proof.
 
 The answer transaction locks the run and wait, accepts one answer, and queues
 one continuation pinned to the original worker, journal and engine ID. Duplicate

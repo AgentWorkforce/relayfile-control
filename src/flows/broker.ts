@@ -189,8 +189,11 @@ export type FlowProviderClient = (action: "repository/admit" | "repository/crede
 export class FlowProviderUnavailable extends BrokerUnavailable {}
 export function httpFlowProviderClient(options: HttpSeamOptions): FlowProviderClient {
   const call = seamCaller(options);
+  // The producer bounds a Git exchange at 60 seconds; allow its response to
+  // finish instead of applying the short credential/Slack RPC timeout.
+  const gitCall = seamCaller({ ...options, timeoutMs: options.timeoutMs ?? 70_000 });
   return async (action, body) => {
-    try { return (await call("POST", `/internal/v1/flows/credentials/${action}`, body)).body; }
+    try { return (await (action === "repository/gitlab" ? gitCall : call)("POST", `/internal/v1/flows/credentials/${action}`, body)).body; }
     catch (error) { if (error instanceof BrokerUnavailable) throw new FlowProviderUnavailable("Provider broker unavailable"); throw error; }
   };
 }

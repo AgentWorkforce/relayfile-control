@@ -396,6 +396,11 @@ paths:
   /api/v1/workers/{workerId}/heartbeat:
     parameters:
       - $ref: "#/components/parameters/WorkerId"
+      - in: header
+        name: X-Agent-Relay-Flow-Runtime
+        required: false
+        schema: { const: v2 }
+        description: Current authenticated worker runtime capability; absence clears v2 eligibility, including unacknowledged assignments.
     post:
       tags: [worker-protocol]
       operationId: workerHeartbeat

@@ -662,11 +662,12 @@ export class FlowsStore {
     };
   }
 
-  async touchWorker(workerId: string): Promise<void> {
+  async touchWorker(workerId: string, flowRuntimeV2?: boolean): Promise<void> {
     await this.database.query(
-      `UPDATE selfhost_workers SET status = 'online', last_seen = now()
+      `UPDATE selfhost_workers SET status = 'online', last_seen = now(),
+        host_info=CASE WHEN $2::boolean IS NULL THEN host_info ELSE host_info || jsonb_build_object('flowRuntimeV2',$2::boolean) END
         WHERE id = $1 AND revoked_at IS NULL`,
-      [workerId],
+      [workerId, flowRuntimeV2 ?? null],
     );
   }
 
@@ -1448,6 +1449,7 @@ export class FlowsStore {
          JOIN selfhost_workflow_runs r ON r.id = a.run_id
         WHERE a.worker_id = $1 AND a.status = 'assigned' AND a.acked_at IS NULL
           AND r.status = 'pending'
+          AND (r.runtime_state IS NULL OR EXISTS (SELECT 1 FROM selfhost_workers w WHERE w.id=$1 AND w.host_info->>'flowRuntimeV2'='true'))
         ORDER BY a.assigned_at`,
       [workerId],
     );

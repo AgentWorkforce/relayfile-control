@@ -34,7 +34,12 @@ export const repositoryRequest = z
   .strictObject({
     host: z.enum(["github", "gitlab"]).default("github"),
     owner: coordinates,
-    repo: coordinates.refine((v) => !v.includes("/")),
+    repo: z
+      .string()
+      .min(1)
+      .max(240)
+      .regex(/^[A-Za-z0-9_.-]+$/)
+      .refine((v) => v !== "." && v !== ".."),
     baseBranch: reference,
     baseSha: z.string().regex(/^[a-f0-9]{40}$/),
     branch: reference.refine((v) => v.startsWith("relayflow/")),
@@ -553,7 +558,7 @@ export class FlowProviderIntegrations {
     if (
       !(
         await this.db.query(
-          `SELECT run_id FROM selfhost_flow_human_waits WHERE status='delivered'
+          `SELECT run_id FROM selfhost_flow_human_waits WHERE status IN ('delivered','posting','ambiguous')
       AND delivery->>'channel'=$1 AND delivery->>'teamId'=$2 LIMIT 1`,
           [channel, teamId],
         )
@@ -576,13 +581,21 @@ export class FlowProviderIntegrations {
         : undefined;
     const candidates = await this.db.query<Wait>(
       `SELECT * FROM selfhost_flow_human_waits WHERE workspace_id=$1 AND status='delivered'
-      AND delivery->>'channel'=$2 AND delivery->>'teamId'=$3 AND delivery->>'connectionId'=$4 AND delivery->>'authorizationRevision'=$5 ORDER BY created_at DESC LIMIT 20`,
+      AND delivery->>'channel'=$2 AND delivery->>'teamId'=$3 AND delivery->>'connectionId'=$4 AND delivery->>'authorizationRevision'=$5
+      AND (delivery->>'userId' IS NULL OR delivery->>'userId'=$6)
+      AND (($7::text IS NOT NULL AND (CASE WHEN $9::boolean THEN delivery->>'ts' ELSE COALESCE(delivery->>'threadTs',delivery->>'ts') END)=$7)
+        OR ($7::text IS NULL AND delivery->>'dm'='true' AND (delivery->>'ts')::numeric<$8::numeric))
+      ORDER BY created_at DESC LIMIT 2`,
       [
         mapping.workspaceId,
         channel,
         teamId,
         mapping.connectionId,
         mapping.authorizationRevision,
+        userId,
+        threadTs ?? null,
+        ts,
+        reaction,
       ],
     );
     const matches = candidates.rows.filter((wait) => {
@@ -590,14 +603,53 @@ export class FlowProviderIntegrations {
       return (
         (!posted.userId || posted.userId === userId) &&
         (threadTs
-          ? threadTs === (posted.threadTs ?? posted.ts)
+          ? threadTs === (reaction ? posted.ts : (posted.threadTs ?? posted.ts))
           : posted.dm && Number(ts) > Number(posted.ts))
       );
     });
+    // A provider may have posted before its response/receipt was persisted.
+    // Keep a potentially matching answer in the durable ingress queue until
+    // reconciliation gives it the authoritative question timestamp.
+    if (matches.length !== 1 || !threadTs) {
+      const pending = await this.db.query(
+        `SELECT run_id FROM selfhost_flow_human_waits WHERE workspace_id=$1 AND status IN ('posting','ambiguous')
+        AND delivery->>'channel'=$2 AND delivery->>'teamId'=$3 AND delivery->>'connectionId'=$4 AND delivery->>'authorizationRevision'=$5
+        AND (delivery->>'userId' IS NULL OR delivery->>'userId'=$6) AND ($7::text IS NOT NULL OR delivery->>'dm'='true') LIMIT 1`,
+        [
+          mapping.workspaceId,
+          channel,
+          teamId,
+          mapping.connectionId,
+          mapping.authorizationRevision,
+          userId,
+          threadTs ?? null,
+        ],
+      );
+      if (pending.rows.length)
+        throw new FlowProviderUnavailable("approval_delivery_pending");
+    }
     if (matches.length !== 1) return false;
     const wait = matches[0]!;
     const run = await this.run(wait.run_id);
     await this.broker("membership", this.identity(run));
+    const human = object(
+      await this.broker("slack", {
+        ...this.identity(run),
+        action: "human",
+        user: userId,
+        connectionId: mapping.connectionId,
+        authorizationRevision: mapping.authorizationRevision,
+        teamId,
+      }),
+    );
+    if (
+      human.human !== true ||
+      human.userId !== userId ||
+      human.teamId !== teamId ||
+      human.connectionId !== mapping.connectionId ||
+      human.authorizationRevision !== mapping.authorizationRevision
+    )
+      throw new FlowProviderUnavailable("slack_human_proof_invalid");
     return this.answer(wait, {
       waitId: wait.wait_id,
       answer,
@@ -636,7 +688,40 @@ export class FlowProviderIntegrations {
           [wait.worker_id, run.workspace_id],
         )
       ).rows[0];
-      if (!worker) fail("human_resume_worker_unavailable");
+      if (!worker) {
+        await tx.query(
+          "UPDATE selfhost_flow_human_waits SET status='answered',answer=$3::jsonb,last_error='human_resume_worker_unavailable',updated_at=now() WHERE run_id=$1 AND wait_id=$2",
+          [run.id, wait.wait_id, JSON.stringify(answer)],
+        );
+        await tx.query(
+          "UPDATE selfhost_workflow_runs SET result=result || $2::jsonb,summary='Your Slack answer was recorded, but the original worker is unavailable. An operator must restore its journal before continuation.',updated_at=now() WHERE id=$1",
+          [
+            run.id,
+            JSON.stringify({
+              humanAnswer: {
+                ...answer,
+                resume: {
+                  status: "blocked",
+                  reason: "human_resume_worker_unavailable",
+                },
+              },
+            }),
+          ],
+        );
+        await tx.query(
+          "INSERT INTO selfhost_run_events(id,run_id,sequence,event_type,payload) SELECT $1,$2,COALESCE(MAX(sequence),0)+1,'human.answered',$3::jsonb FROM selfhost_run_events WHERE run_id=$2",
+          [
+            randomUUID(),
+            run.id,
+            JSON.stringify({
+              waitId: wait.wait_id,
+              resumeStatus: "blocked",
+              reason: "human_resume_worker_unavailable",
+            }),
+          ],
+        );
+        return true;
+      }
       const nextId = randomUUID();
       const proxyToken = opaqueToken("sh_fp_");
       const state = {

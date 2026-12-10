@@ -137,7 +137,30 @@ async function setup(t: TestContext) {
               { error: "slack_user_not_found", message: "User unavailable" },
               { status: 404 },
             )
-          : Response.json(target);
+          : Response.json(
+              body.channelName
+                ? {
+                    connectionId,
+                    authorizationRevision: "0",
+                    teamId: target.teamId,
+                    channel: "C0APPROVAL",
+                    dm: false,
+                  }
+                : target,
+            );
+      if (action === "slack" && body.action === "human")
+        return body.user === "U0BOTUSER"
+          ? Response.json(
+              { error: "slack_user_not_found", message: "Bot account" },
+              { status: 404 },
+            )
+          : Response.json({
+              human: true,
+              userId: body.user,
+              connectionId,
+              authorizationRevision: "0",
+              teamId: target.teamId,
+            });
       if (action === "slack" && body.action === "post") {
         posts++;
         assert.match(body.text, /&lt;private&gt;/);
@@ -147,10 +170,22 @@ async function setup(t: TestContext) {
             { error: "provider_unavailable" },
             { status: 503 },
           );
-        return Response.json({ ...target, ts: "1700000000.000100" });
+        return Response.json({
+          connectionId,
+          authorizationRevision: "0",
+          teamId: target.teamId,
+          channel: body.channel,
+          ts: `1700000000.${String(99 + posts).padStart(6, "0")}`,
+        });
       }
       if (action === "slack" && body.action === "lookup")
-        return Response.json({ ...target, ts: "1700000000.000100" });
+        return Response.json({
+          connectionId,
+          authorizationRevision: "0",
+          teamId: target.teamId,
+          channel: body.channel,
+          ts: "1700000000.000100",
+        });
       throw new Error(`Unexpected fixture action ${action}`);
     },
   });
@@ -196,7 +231,7 @@ async function setup(t: TestContext) {
       },
     });
   }
-  async function park() {
+  async function park(to = QUESTION.to) {
     const created = await create();
     assert.equal(created.status, 201);
     const assignment = await cp.flows.claimNext(worker);
@@ -213,7 +248,7 @@ async function setup(t: TestContext) {
           result: {
             completionReason: "needs_human",
             engineRunId: "engine-fixture",
-            humanWait: QUESTION,
+            humanWait: { ...QUESTION, to },
           },
         },
       },
@@ -390,6 +425,10 @@ test("an ambiguous Slack post reconciles its message id and never posts the ques
     )
   ).rows[0]!;
   assert.equal(wait.status, "ambiguous");
+  await assert.rejects(
+    cp.integrations.ingestSlack(cp.event()),
+    /approval_delivery_pending/,
+  );
   assert.equal(
     (
       await cp.api(`/api/v1/workflows/runs/${runId}/human/retry-delivery`, {
@@ -489,9 +528,18 @@ test("GitLab requests cannot bypass the first launch pin check through the raw g
   const assignment = await cp.flows.claimNext(cp.worker);
   assert.ok(assignment);
   const payload = JSON.parse(assignment.workflowRef.value);
+  const challenge = await cp.api(
+    `${payload.providerCredential.gitlabPath}/info/refs?service=git-upload-pack`,
+  );
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.headers.get("www-authenticate") ?? "", /^Basic /);
   const response = await cp.api(
     `${payload.providerCredential.gitlabPath}/info/refs?service=git-upload-pack`,
-    { token: payload.providerCredential.token },
+    {
+      headers: {
+        authorization: `Basic ${Buffer.from(`oauth2:${payload.providerCredential.token}`).toString("base64")}`,
+      },
+    },
   );
   assert.equal(response.status, 200);
   assert.deepEqual(
@@ -532,9 +580,141 @@ test("cancelling a parked run prevents delivery and a later answer cannot resume
   );
 });
 
+test("an old outstanding approval thread stays answerable after twenty newer questions", async (t) => {
+  const cp = await setup(t);
+  const ids: string[] = [];
+  for (let n = 0; n < 21; n++) ids.push(await cp.park());
+  await cp.integrations.drain();
+  await cp.integrations.drain();
+  await cp.integrations.drain();
+  assert.equal(cp.posts(), 21);
+  assert.equal(
+    await cp.integrations.ingestSlack(cp.event("U0APPROVER", true)),
+    true,
+  );
+  assert.equal(
+    (
+      await cp.database.query(
+        "SELECT id FROM selfhost_workflow_runs WHERE resumed_from_run_id=$1",
+        [ids[0]],
+      )
+    ).rows.length,
+    1,
+  );
+});
+
+test("a channel reaction needs canonical proof that the reacting account is human", async (t) => {
+  const cp = await setup(t);
+  const runId = await cp.park("slack:#approvals");
+  await cp.integrations.drain();
+  const event = (user: string) => ({
+    workspaceId: cp.tenant.workspaceId,
+    connectionId: cp.event().connectionId,
+    payload: {
+      team_id: "T0FIXTURE",
+      event: {
+        type: "reaction_added",
+        user,
+        reaction: "white_check_mark",
+        item: {
+          type: "message",
+          channel: "C0APPROVAL",
+          ts: "1700000000.000100",
+        },
+      },
+    },
+  });
+  assert.equal(await cp.integrations.ingestSlack(event("U0BOTUSER")), false);
+  assert.equal(
+    (
+      await cp.database.query(
+        "SELECT id FROM selfhost_workflow_runs WHERE resumed_from_run_id=$1",
+        [runId],
+      )
+    ).rows.length,
+    0,
+  );
+  assert.equal(await cp.integrations.ingestSlack(event("U0APPROVER")), true);
+});
+
+test("an answer for a revoked worker is recorded as blocked and does not poison Slack projection", async (t) => {
+  const cp = await setup(t);
+  const runId = await cp.park();
+  await cp.integrations.drain();
+  assert.equal(
+    (
+      await cp.api(`/api/v1/workers/${cp.workerId}`, {
+        method: "DELETE",
+        token: cp.tenant.ownerToken,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(await cp.integrations.ingestSlack(cp.event()), true);
+  const run = await cp.api(`/api/v1/workflows/runs/${runId}`, {
+    token: cp.tenant.memberToken,
+  });
+  assert.equal(run.body.result.humanAnswer.resume.status, "blocked");
+  assert.match(run.body.summary, /original worker is unavailable/);
+  assert.equal(
+    (
+      await cp.database.query(
+        "SELECT id FROM selfhost_workflow_runs WHERE resumed_from_run_id=$1",
+        [runId],
+      )
+    ).rows.length,
+    0,
+  );
+});
+
+test("an enrolled worker can advertise its upgraded runtime without re-enrollment", async (t) => {
+  const cp = await setup(t);
+  await cp.database.query(
+    "UPDATE selfhost_workers SET host_info='{}' WHERE id=$1",
+    [cp.workerId],
+  );
+  assert.equal((await cp.create()).status, 201);
+  assert.equal(await cp.flows.claimNext(cp.worker), null);
+  assert.equal(
+    (
+      await cp.api(`/api/v1/workers/${cp.workerId}/heartbeat`, {
+        method: "POST",
+        token: cp.workerToken,
+        headers: { "x-agent-relay-flow-runtime": "v2" },
+      })
+    ).status,
+    200,
+  );
+  assert.ok(await cp.flows.claimNext(cp.worker));
+  assert.equal((await cp.flows.unackedAssignments(cp.workerId)).length, 1);
+  await cp.api(`/api/v1/workers/${cp.workerId}/heartbeat`, {
+    method: "POST",
+    token: cp.workerToken,
+  });
+  assert.equal((await cp.flows.unackedAssignments(cp.workerId)).length, 0);
+});
+
+test("the .github repository name is accepted but dot path segments are refused", async (t) => {
+  const cp = await setup(t);
+  const run = (name: string) =>
+    cp.api("/api/v1/workflows/run", {
+      method: "POST",
+      token: cp.tenant.memberToken,
+      body: {
+        workflow: SOURCE,
+        fileType: "ts",
+        repositoryGrant: { ...REPOSITORY, repo: name },
+      },
+    });
+  assert.equal((await run(".github")).status, 201);
+  for (const name of [".", "..", "../other"])
+    assert.equal((await run(name)).status, 400);
+});
+
 test("signed Slack ingress reaches the durable answer consumer before Relayfile projection", async (t) => {
   const cp = await setup(t);
   const runId = await cp.park();
+  cp.setUncertain();
   await cp.integrations.drain();
   const event = cp.event();
   const raw = JSON.stringify({
@@ -577,6 +757,16 @@ test("signed Slack ingress reaches the durable answer consumer before Relayfile 
       await cp.integrations.ingestSlack(input);
     },
   });
+  await consumer.drain();
+  assert.equal(fake.requests.length, 0); // The answer remains durable until question reconciliation.
+  await cp.database.query(
+    "UPDATE selfhost_flow_human_waits SET claim_until=NULL WHERE run_id=$1",
+    [runId],
+  );
+  await cp.integrations.drain();
+  await cp.database.query(
+    "UPDATE webhook_envelopes SET visible_at=now() WHERE state='queued'",
+  );
   await consumer.drain();
   assert.equal(fake.requests.length, 1);
   assert.equal(

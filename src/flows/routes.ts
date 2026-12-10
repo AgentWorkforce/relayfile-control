@@ -341,6 +341,8 @@ export function createFlowsHandler(deps: {
     }
     if ((params = match(path, /^\/api\/v1\/workflows\/runs\/([^/]+)\/gitlab(\/.*)$/)) && ["GET", "POST", "PUT"].includes(method)) {
       if (!store.providerIntegrations) throw new FlowsError(503, "provider_broker_unavailable", "Provider broker is not configured");
+      // Git starts without credentials and needs this challenge to invoke askpass.
+      response.setHeader("www-authenticate", 'Basic realm="flow-gitlab"');
       // Git's askpass uses Basic credentials; the password is only this run's opaque proxy bearer.
       let token = bearer(request);
       if (!token && request.headers.authorization?.startsWith("Basic ")) {
@@ -376,7 +378,7 @@ export function createFlowsHandler(deps: {
     if ((params = match(path, /^\/api\/v1\/workers\/([^/]+)\/heartbeat$/)) && method === "POST") {
       const worker = await workerAuth(request, params[0]!);
       await maintain();
-      await store.touchWorker(worker.id);
+      await store.touchWorker(worker.id, request.headers["x-agent-relay-flow-runtime"] === "v2");
       send(response, 200, { ok: true, nextHeartbeatMs: config.heartbeatIntervalMs });
       return true;
     }
