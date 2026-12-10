@@ -12,6 +12,7 @@ import { Consumer } from "../src/consumer/consumer.ts";
 import { RelayfileClient } from "../src/relayfile/client.ts";
 import {
   fakeRelayfile,
+  listen,
   fixtureConfig,
   sign,
   FIXTURE,
@@ -904,6 +905,30 @@ test(
   { timeout: 10000 },
   async (t) => {
     const cp = await setup(t);
+    let didClose!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      didClose = resolve;
+    });
+    let didFinish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      didFinish = resolve;
+    });
+    const subscribe = cp.flows.onWork.bind(cp.flows);
+    cp.flows.onWork = (listener) => {
+      const unsubscribe = subscribe(listener);
+      return () => {
+        unsubscribe();
+        didFinish();
+      };
+    };
+    const server = await listen((request, response) => {
+      response.once("close", didClose);
+      cp.app.app.publicHandler(request, response);
+    });
+    t.after(async () => {
+      cp.flows.onWork = subscribe;
+      await server.close();
+    });
     let started!: () => void;
     const entered = new Promise<void>((resolve) => {
       started = resolve;
@@ -930,15 +955,14 @@ test(
       cp.flows.claimNext = claim;
     });
     const response = await fetch(
-      `${cp.origin}/api/v1/workers/${cp.workerId}/queue`,
+      `${server.url}/api/v1/workers/${cp.workerId}/queue`,
       { headers: { authorization: `Bearer ${cp.workerToken}` } },
     );
     await entered;
     await response.body!.cancel();
-    // Let the real server receive the socket close before releasing the in-flight DB seam.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await closed; // Observe the actual server-side close, not elapsed time.
     release();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await finished; // The queue unsubscribed after deciding not to claim.
     assert.equal(claims, 0);
   },
 );
