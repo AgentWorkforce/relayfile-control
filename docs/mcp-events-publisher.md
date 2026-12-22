@@ -27,8 +27,9 @@ Provider webhooks drive everything. Nothing polls a provider.
 | A deployment that adds its own Nango environment (optional) | direct, even when Nango holds the connection | direct, or Nango: `/api/v1/webhooks/nango` |
 | Agent Relay Cloud | not this service; Cloud has its own ingest | not this service |
 
-Notion and Jira have no direct route here, so without Nango their webhooks
-cannot reach this service. Linear has one (`/api/v1/webhooks/linear`), but only
+**Notion is not supported on self-hosted relay-control for now**, directly or
+through Nango: no Notion event is published to chats. Jira is not supported
+either. A self-hosted deployment needs no Nango environment. Linear has a direct route (`/api/v1/webhooks/linear`), but only
 its Relayfile write happens: no Linear event is published to chats.
 
 **Use the direct GitHub route even with Nango.** Nango cannot check GitHub App
@@ -48,8 +49,8 @@ operator's approval.
 
 ### 1. relay-control
 
-1. Deploy a build whose provider endpoint accepts `rw_` workspace ids. An
-   older one answers 400 and those events are dropped.
+1. Deploy a build whose provider endpoint accepts `rw_` workspace ids
+   (AgentWorkforce/relay-control#590). An older one answers 400 and those events are dropped.
 2. Set `SELFHOST_MCP_EVENTS=on` and `SELFHOST_MCP_EVENTS_PUMP=on`, with hosted
    OAuth working.
 3. Set `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or `_FILE`) to a new random value
@@ -159,10 +160,12 @@ curl -fsS -X POST http://127.0.0.1:3101/api/v1/admin/bindings \
   -d '{"workspaceId":"rw_0a1b2c3d","provider":"slack","connectionId":"slack-acme","nativeIds":{"team_id":"T0123456"}}'
 ```
 
-- `workspaceId` is the workspace's `rw_` id. relay-control maps it to its own
-  workspace (`workspaces.cloud_relay_workspace_id`, or
-  `relaycast_workspace_id`). An id it does not know, or that matches two
-  workspaces, drops the event.
+- `workspaceId` must start with `rw_`. For a workspace imported from Cloud, use
+  its Cloud id (`workspaces.cloud_relay_workspace_id` in relay-control). For one
+  created on this installation, use `rw_` followed by relay-control's workspace
+  id, for example `rw_7d9f0c52-3b1e-4c1a-9a55-0e6f4b8a2c11`; this needs a build
+  with AgentWorkforce/relay-control#590. An id relay-control does not know, or
+  that matches two workspaces, drops the event.
 - `nativeIds` is what the direct routes match: the GitHub installation id, the
   Slack team id. With Nango, `connectionId` must be Nango's connection id.
 - One GitHub installation bound to several workspaces is published to each. A
