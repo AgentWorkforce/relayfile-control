@@ -154,7 +154,13 @@ export const forwardEnvelope: EnvelopeHandler = async (row, ctx) => {
     if (providerFamily(row.provider) === "slack" && ctx.onSlackEvent) {
       await ctx.onSlackEvent({ workspaceId, connectionId: row.connection_id, eventId: row.request_id, payload });
     }
-    if (!baseUrl || !ctx.relayfile) throw new RetryableHandlerError("relayfile_not_configured");
+    if (!baseUrl) {
+      // No Relayfile server for this workspace: there is no file to write, so finish instead of retrying into the DLQ.
+      if (claimSurface && claimId) await completeClaim(ctx.db, claimSurface, claimId, claimAttempt);
+      return { type: "ack", reason: "relayfile_not_configured", payloadReadMs };
+    }
+    // A server is named but this process has no client for it: a misconfiguration, so keep the delivery.
+    if (!ctx.relayfile) throw new RetryableHandlerError("relayfile_client_missing");
     const body = buildEnvelopeBody(row, workspaceId, payload);
     const started = Date.now();
     let result;

@@ -62,6 +62,8 @@ async function main(): Promise<void> {
   if (config.ROLE !== "ingress") {
     // A consumer without the Relayfile secret would claim and dead-letter every envelope.
     if (!config.RELAYFILE_INTERNAL_HMAC_SECRET) throw new Error("RELAYFILE_INTERNAL_HMAC_SECRET is required for ROLE=consumer|all");
+    // Deliveries are then acknowledged without a file write, except for bindings that name their own server.
+    if (!config.RELAYFILE_BASE_URL) logger.event("relayfile_not_configured", { area: "server", missing: "RELAYFILE_BASE_URL" });
     const relayfile = new RelayfileClient({ hmacSecret: config.RELAYFILE_INTERNAL_HMAC_SECRET, retry503: config.RELAYFILE_BACKPRESSURE_RETRY_503 });
     consumer = new Consumer({ db, config, logger, metrics: app.metrics, entitlement, cooldowns: app.cooldowns, relayfile,
       ...(flows?.deps.store.providerIntegrations ? { onSlackEvent: async input => { await flows.deps.store.providerIntegrations!.ingestSlack(input); } } : {}),
