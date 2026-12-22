@@ -260,6 +260,12 @@ relay-control delivers an event once for 7 days. The archive keeps events
 longer (14 days by default), so replaying one older than 7 days can wake a chat
 a second time.
 
+An event's time is the provider's. If the webhook gives none, as for a created
+or deleted branch, it is when the webhook first arrived, and stays the same for
+retries and replays. If GitHub redelivers a webhook after its stored copy has
+been cleaned up (`ENVELOPE_RETENTION_SECONDS`), the event gets a new arrival
+time but keeps its `sourceId`.
+
 A workspace with `LANE_MAX_QUEUED` waiting events sheds further ones. Shed
 events, and ones the database refused, are logged as `mcp_event_not_queued`
 and are not retried.

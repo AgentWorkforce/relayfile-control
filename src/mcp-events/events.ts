@@ -20,7 +20,8 @@ export type McpProviderEvent = {
   sourceId: string;
   /** The provider's own id for the installation; relay-control finds its connection by it. */
   providerAccountId?: string;
-  occurredAt: string | null;
+  /** The provider's time for the event, else when its webhook arrived. */
+  occurredAt: string;
   fields: McpEventFields;
   summary: string;
   truncated?: true;
@@ -242,7 +243,8 @@ export async function mcpProviderEventsFrom(
         workspaceId,
         sourceId,
         ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
-        occurredAt: occurrence.occurredAt?.toISOString() ?? null,
+        // Only here: some normalizers would use a timestamp passed to them in place of the provider's own.
+        occurredAt: (occurrence.occurredAt ?? new Date(row.received_at)).toISOString(),
         fields,
         summary: entry.declaration.summarize(occurrence),
         ...(truncated ? { truncated: true as const } : {}),
