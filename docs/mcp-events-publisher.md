@@ -19,6 +19,42 @@ GitHub / Slack / Nango ──▶ ingress (signature) ──▶ queue ──▶ R
 
 Provider webhooks drive everything. Nothing polls a provider.
 
+## Restrict GitHub intake before storage
+
+For an installation covering more repositories than the service should retain,
+set `GITHUB_WEBHOOK_REPOSITORY_IDS` on **every ingress replica**. Use immutable
+positive numeric repository IDs. For example, Helm values for two repositories:
+
+```yaml
+extraEnv:
+  - name: GITHUB_WEBHOOK_REPOSITORY_IDS
+    value: "12345,67890"
+```
+
+Omission preserves unrestricted intake. An empty value, spaces, duplicates,
+noncanonical decimal IDs or unsafe integers fail startup. Verify the image
+supports the option and every replica has rolled out before opening the route.
+Close the route before rolling back to an older image. Existing queue rows,
+archives and retention policy are unchanged.
+
+Use GitHub's direct signed route or its `/cloud` alias. After signature and
+JSON validation, only a numeric top-level `repository.id` in the list is
+eligible for normal binding and queue checks. Repository names, installation
+IDs and nested references such as a fork in a pull request cannot qualify a
+delivery. The complete payload of an admitted event can still reference a fork.
+This applies to all GitHub events, even with the MCP publisher disabled.
+
+Missing or unlisted repositories, installation-wide events, ambiguous wrappers
+and GitHub forwards on Nango or Hookdeck receive HTTP 202 with
+`dropped: true` and `reason: "github_repository_filtered"` before any binding
+lookup or durable write. The filter recognizes forwards by GitHub provider
+family or paired `x-github-event` and `x-github-delivery` headers on the HTTP
+request or in a supported request wrapper, even with a custom provider label.
+Use only the direct route for GitHub. A mislabeled forward lacking both signals
+cannot be distinguished from another provider. Monitor `ingest_dropped_total` with that reason.
+Verify a permitted delivery returns `queue: "webhook-events"` on first receipt.
+HTTP 202 alone is insufficient. Other provider families keep their usual rules.
+
 ## Which route each deployment uses
 
 | Deployment | GitHub | Slack |

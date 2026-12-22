@@ -36,6 +36,22 @@ function hasGitHubHeaders(headers: Headers): boolean {
   return Boolean(header(headers, "x-github-delivery") && header(headers, "x-github-event"));
 }
 
+/** Provider labels on forwarded deliveries are operator-defined. Also check
+ * the original HTTP headers in the wrapper shapes supported by the publisher. */
+export function forwardHasGitHubHeaders(headers: Headers, body: unknown): boolean {
+  if (hasGitHubHeaders(headers)) return true;
+  if (!isObject(body)) return false;
+  for (const outer of [body, body.payload]) {
+    if (!isObject(outer)) continue;
+    for (const request of [outer, outer.request]) {
+      if (!isObject(request) || !isObject(request.headers)) continue;
+      const names = new Set(Object.keys(request.headers).map((key) => key.toLowerCase()));
+      if (names.has("x-github-delivery") && names.has("x-github-event")) return true;
+    }
+  }
+  return false;
+}
+
 function nangoProviderIdentifier(body: Record<string, unknown> | null, headers: Headers): string | undefined {
   const payload = isObject(body?.payload) ? body.payload : {};
   const pick = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v).trim() : "") || undefined;
