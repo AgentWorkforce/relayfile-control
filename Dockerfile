@@ -28,11 +28,12 @@ COPY --from=build /tmp/relayfile-control-0.1.0.tgz /tmp/package.tgz
 COPY package-lock.json /tmp/package-lock.json
 # Install the packed package with the versions the tests validated: unpack it,
 # put the committed lockfile beside it, and `npm ci` its production deps.
+# --omit=peer: @relayfile/mcp-events names a CLI package with native binaries as a peer, and nothing here loads it.
 RUN mkdir -p node_modules/@relayfile/control \
  && tar -xzf /tmp/package.tgz -C node_modules/@relayfile/control --strip-components=1 \
  && cp /tmp/package-lock.json node_modules/@relayfile/control/package-lock.json \
  && cd node_modules/@relayfile/control \
- && npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
+ && npm ci --omit=dev --omit=peer --ignore-scripts --no-audit --no-fund \
  && rm /tmp/package.tgz /tmp/package-lock.json \
  && chown -R node:node /app
 USER node

@@ -1,21 +1,41 @@
+import { exceededMcpEventDetailLimit, MCP_EVENT_CATALOG_VERSION, MCP_EVENT_REGISTRY, type McpEventFields, type McpEventInput } from "@relayfile/mcp-events";
 import { providerFamily } from "../envelope/classify.ts";
 import type { EnvelopeRow } from "../envelope/model.ts";
+import { TerminalHandlerError } from "../relayfile/client.ts";
 
 /**
  * The provider events relay-control's MCP Events endpoint accepts, built from
- * one verified, workspace-resolved webhook envelope. relay-control owns the
- * event semantics (filters, summaries, dedupe identity); this only unwraps the
- * transport and picks the event name. Shapes: relay-control
- * src/mcp/chatgpt-events/provider-ingest.ts.
+ * one verified, workspace-resolved webhook envelope. `@relayfile/mcp-events`
+ * owns what an event is (names, fields, summary, dedupe identity); this only
+ * unwraps the transport and wraps the result in relay-control's version 2
+ * envelope (AgentWorkforce/relay-control#581, its docs/mcp-oauth.md).
  */
-export type McpProviderEvent =
-  | { workspaceId: string; name: "github.pull_request"; eventType: string; payload: Record<string, unknown>; deliveryId?: string }
-  | { workspaceId: string; name: "slack.message.created"; connectionId: string; record: Record<string, unknown>; deliveryId?: string };
+export type McpProviderEvent = {
+  version: 2;
+  catalogVersion: string;
+  name: string;
+  provider: string;
+  workspaceId: string;
+  /** Dedupe identity: the same for a retry and for either ingress route. */
+  sourceId: string;
+  /** The provider's own id for the installation; relay-control finds its connection by it. */
+  providerAccountId?: string;
+  occurredAt: string | null;
+  fields: McpEventFields;
+  summary: string;
+  truncated?: true;
+  detail: Record<string, unknown>;
+};
+
+/** One unwrapped provider event, before the registry has said which MCP events it is. */
+type Source = Pick<McpEventInput, "eventType" | "payload" | "deliveryId"> & { provider: string; providerAccountId: string | null };
 
 /** `ingress`, not `kind`, tells a Nango envelope from a direct one: the queued row to publish has its own kind. */
 type SourceRow = Pick<EnvelopeRow, "ingress" | "provider" | "headers">;
 
-const GITHUB_KINDS = new Set(["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment"]);
+/** `issues` for `issues.opened`. */
+const family = (eventType: string) => eventType.split(".")[0]!;
+const GITHUB_KINDS = new Set(MCP_EVENT_REGISTRY.list().filter((e) => e.providerId === "github").flatMap((e) => e.sourceWebhookTypes.map(family)));
 const SLACK_KINDS = new Set(["message", "app_mention"]);
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -23,9 +43,11 @@ function isObject(v: unknown): v is Record<string, unknown> {
 }
 const object = (v: unknown): Record<string, unknown> | null => (isObject(v) ? v : null);
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
-
-/** relay-control bounds delivery ids at 256 characters and dedupes without one. */
-const delivery = (id: string | null): { deliveryId?: string } => (id && id.length <= 256 ? { deliveryId: id } : {});
+/** An id short enough for relay-control. A longer delivery id is left out, and the event is then deduped by its content. */
+const id = (v: unknown): string | null => {
+  const value = typeof v === "number" ? String(v) : text(v);
+  return value && value.length <= 256 ? value : null;
+};
 
 /**
  * Whether an envelope could carry an MCP event, from its queue row alone (the
@@ -83,7 +105,7 @@ function inferGitHubKind(body: Record<string, unknown>): string | null {
     return isObject(body.review) ? "pull_request_review" : "pull_request";
   }
   if (isObject(body.issue)) return isObject(body.comment) ? "issue_comment" : "issues";
-  return null;
+  return typeof body.ref === "string" && typeof body.before === "string" && typeof body.after === "string" ? "push" : null;
 }
 
 /** Nango can nest the original request (`{headers, body}` or `{request: {headers, body}}`) inside its payload. */
@@ -96,22 +118,20 @@ function unwrapGitHub(row: SourceRow, payload: unknown): { kind: string; body: R
     object(outer.body) ?? object(request?.body) ?? (headers ? (object(outer.payload) ?? object(outer.data) ?? object(request?.payload)) : null) ?? outer;
   const kind = headerOf(headers, "x-github-event") ?? text(row.headers["x-github-event"]) ?? inferGitHubKind(body);
   if (!kind) return null;
-  // Without GitHub's own id, relay-control hashes the payload, so both ingress paths still agree. A Nango id would not.
+  // Without GitHub's own id, the registry hashes the payload, so both ingress paths still agree. A Nango id would not.
   return { kind, body, deliveryId: headerOf(headers, "x-github-delivery") ?? text(row.headers["x-github-delivery"]) };
 }
 
-function githubEvent(row: SourceRow, workspaceId: string, payload: unknown): McpProviderEvent | null {
+function githubSource(row: SourceRow & Pick<EnvelopeRow, "native_ids">, payload: unknown): Source | null {
   const source = unwrapGitHub(row, payload);
-  if (!source || !GITHUB_KINDS.has(source.kind)) return null;
-  // GitHub delivers a pull request's conversation comments as issue comments.
-  if (source.kind === "issue_comment" && !isObject(object(source.body.issue)?.pull_request)) return null;
+  if (!source) return null;
   const action = text(source.body.action);
   return {
-    workspaceId,
-    name: "github.pull_request",
+    provider: "github",
     eventType: action ? `${source.kind}.${action}` : source.kind,
     payload: source.body,
-    ...delivery(source.deliveryId),
+    deliveryId: id(source.deliveryId),
+    providerAccountId: id(object(source.body.installation)?.id) ?? id(row.native_ids.installation_id),
   };
 }
 
@@ -129,7 +149,7 @@ function isOwnSlackPost(envelope: Record<string, unknown>, event: Record<string,
     && envelope.authorizations.some((a) => isObject(a) && a.is_bot === true && text(a.user_id) === user);
 }
 
-function slackEvent(row: SourceRow & Pick<EnvelopeRow, "connection_id" | "received_at">, workspaceId: string, payload: unknown): McpProviderEvent | null {
+function slackSource(row: SourceRow & Pick<EnvelopeRow, "connection_id" | "native_ids" | "received_at">, payload: unknown): Source | null {
   const envelope = providerBody(row, payload);
   if (!envelope || !row.connection_id) return null;
   const event = object(envelope.event) ?? envelope;
@@ -152,33 +172,83 @@ function slackEvent(row: SourceRow & Pick<EnvelopeRow, "connection_id" | "receiv
     thread_ts: text(event.thread_ts),
     subtype,
   };
+  const eventType = type === "app_mention" ? "app_mention" : "message.created";
   return {
-    workspaceId,
-    name: "slack.message.created",
-    connectionId: row.connection_id,
-    record: {
+    provider: "slack",
+    eventType,
+    payload: {
       channel,
       ts,
       text: typeof event.text === "string" ? event.text : "",
       ...Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== null)),
-      _webhook: { eventType: type === "app_mention" ? "app_mention" : "message.created", receivedAt: new Date(row.received_at).toISOString() },
+      _webhook: { eventType, receivedAt: new Date(row.received_at).toISOString() },
     },
-    ...delivery(text(envelope.event_id)),
+    deliveryId: id(envelope.event_id),
+    providerAccountId: id(envelope.team_id) ?? id(row.native_ids.team_id),
   };
 }
 
-/** The MCP event one envelope carries, or null when it carries none. */
-export function mcpProviderEventFrom(
-  row: SourceRow & Pick<EnvelopeRow, "connection_id" | "received_at">,
-  workspaceId: string,
-  payload: unknown,
-): McpProviderEvent | null {
+function sourceFrom(row: Parameters<typeof slackSource>[0], payload: unknown): Source | null {
   switch (providerFamily(row.provider)) {
     case "github":
-      return githubEvent(row, workspaceId, payload);
+      return githubSource(row, payload);
     case "slack":
-      return slackEvent(row, workspaceId, payload);
+      return slackSource(row, payload);
     default:
       return null;
   }
+}
+
+/** An event no retry can make acceptable. Names it, so an operator can find it. */
+export class McpEventRefusedError extends TerminalHandlerError {
+  constructor(code: string, readonly event: Pick<McpProviderEvent, "name" | "sourceId">, reason: string) {
+    super(code, null, reason);
+  }
+}
+
+/**
+ * The MCP events one webhook carries: none, or usually one. Built again on each
+ * attempt from the stored webhook, so a retry after an upgrade uses the new
+ * catalogue. Its `sourceId` does not change.
+ */
+export async function mcpProviderEventsFrom(
+  row: Parameters<typeof slackSource>[0],
+  workspaceId: string,
+  payload: unknown,
+): Promise<McpProviderEvent[]> {
+  const source = sourceFrom(row, payload);
+  if (!source) return [];
+  const events: McpProviderEvent[] = [];
+  for (const entry of MCP_EVENT_REGISTRY.list()) {
+    if (entry.providerId !== source.provider || !entry.sourceWebhookTypes.some((type) => type === source.eventType || type === family(source.eventType))) continue;
+    // The connection is the binding's, whichever route the webhook took, so both routes give a Slack message one identity.
+    const occurrence = await entry.declaration.normalize({ workspaceId, connectionId: row.connection_id, eventType: source.eventType, payload: source.payload, deliveryId: source.deliveryId });
+    if (!occurrence) continue;
+    const event = { name: entry.name, sourceId: occurrence.sourceId };
+    let projected: ReturnType<typeof entry.projectFields>;
+    try {
+      projected = entry.projectFields(occurrence.data, occurrence);
+    } catch (error) {
+      if (error instanceof RangeError) throw new McpEventRefusedError("mcp_event_too_large", event, error.message);
+      if (error instanceof TypeError) throw new McpEventRefusedError("mcp_event_invalid", event, error.message);
+      throw error;
+    }
+    const detail = entry.declaration.detail(occurrence);
+    const limit = exceededMcpEventDetailLimit(detail);
+    if (limit) throw new McpEventRefusedError("mcp_event_too_large", event, limit);
+    events.push({
+      version: 2,
+      catalogVersion: MCP_EVENT_CATALOG_VERSION,
+      ...event,
+      provider: entry.providerId,
+      workspaceId,
+      ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
+      occurredAt: occurrence.occurredAt?.toISOString() ?? null,
+      fields: projected.fields,
+      summary: entry.declaration.summarize(occurrence),
+      ...(projected.truncated ? { truncated: true as const } : {}),
+      detail,
+    });
+  }
+  return events;
 }
