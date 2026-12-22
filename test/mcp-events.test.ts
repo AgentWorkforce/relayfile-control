@@ -288,6 +288,7 @@ describe("MCP Events publisher: dispositions", () => {
   const cases: [string, FakeResponse, string, string][] = [
     ["400 is terminal", { status: 400, body: { error: "invalid_request" } }, "done", "mcp_events_rejected_400"],
     ["unknown workspace is terminal", { status: 404, body: { error: "workspace_not_found" } }, "done", "mcp_events_rejected_404"],
+    ["an event relay-control does not know yet retries", { status: 409, body: { error: "unknown_event" } }, "queued", "mcp_events_unknown_event"],
     ["endpoint off retries", { status: 404, body: { error: "not_found" } }, "queued", "mcp_events_misconfigured"],
     ["a redirect is not followed and retries", { status: 302, headers: { location: "http://127.0.0.1:1/" } }, "queued", "mcp_events_unavailable"],
     ["429 retries", { status: 429 }, "queued", "mcp_events_unavailable"],

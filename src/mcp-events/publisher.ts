@@ -54,9 +54,11 @@ export function httpMcpEventsClient(opts: { baseUrl: string; token: string; fetc
       if (status === 400 || status === 413 || status === 422 || (status === 404 && hint.reason === "workspace_not_found")) {
         throw new TerminalHandlerError(`mcp_events_rejected_${status}`, status, hint.reason);
       }
+      // relay-control runs an older event catalogue: keep the event until it is upgraded.
+      const unknownEvent = status === 409 && hint.reason === "unknown_event";
       // 401/403 (token mismatch) and 404 (endpoint off) are configuration: keep the event until an operator fixes it.
       throw new McpPublishError(
-        status === 401 || status === 403 || status === 404 ? "mcp_events_misconfigured" : "mcp_events_unavailable",
+        unknownEvent ? "mcp_events_unknown_event" : status === 401 || status === 403 || status === 404 ? "mcp_events_misconfigured" : "mcp_events_unavailable",
         status,
         hint.reason,
         retryAfterMs !== null ? Math.ceil(retryAfterMs / 1000) : hint.retryAfterSeconds,

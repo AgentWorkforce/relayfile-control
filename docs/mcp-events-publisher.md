@@ -191,6 +191,7 @@ being slow or down cannot delay or fail a Relayfile write or refuse a webhook.
 | 2xx | done |
 | 400, 413, 422, 404 `workspace_not_found`, or an event over 1 MiB | dropped (`ack_terminal`): a retry cannot succeed |
 | 401, 403, 404 (endpoint off) | `mcp_events_misconfigured`: retried |
+| 409 `unknown_event`: its event catalogue is older than this service's | `mcp_events_unknown_event`: retried. Deploy relay-control first when a release adds an event |
 | 429, 5xx, timeout, network, anything else | retried |
 
 Retries use the queue's schedule: 60 s doubling to 15 minutes, never sooner
