@@ -98,6 +98,13 @@ Jira and Notion have no direct routes: Cloud receives them only through Nango
 and does no provider-native verification (not in the code, do not invent one).
 Google Mail arrives as a Nango forward of a Pub/Sub notification.
 
+**GitHub App.** Create it with the
+[manifest kit in relay-control](https://github.com/AgentWorkforce/relay-control/tree/main/docs/github-app-manifest).
+relayfile-control owns the App's webhook URL, `/api/v1/webhooks/github` (also
+under `/cloud`), and its webhook secret, `GITHUB_WEBHOOK_SECRET`. relay-control
+owns the App id and signing key. App and installation ids belong in each
+deployment's own runbook, not here.
+
 ### 2.2 Verification (per ingress, raw bytes before parse) **HARD**
 
 All comparisons use `crypto.timingSafeEqual` on equal-length buffers. Any
