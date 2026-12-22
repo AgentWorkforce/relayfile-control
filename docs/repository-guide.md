@@ -42,6 +42,7 @@ Every setting is an environment variable with a finite default; see
 |---|---|
 | `DATABASE_URL` | Postgres (own database, e.g. `relayfile_control`) |
 | `MIGRATE_ON_START=1` | apply `migrations/` under an advisory lock (or run them out of band) |
+| `GITHUB_WEBHOOK_REPOSITORY_IDS` | optional strict comma-separated repository IDs. Restricts direct GitHub deliveries [before storage](mcp-events-publisher.md#restrict-github-intake-before-storage) and drops GitHub forwards. Omit to disable. |
 | `GITHUB_WEBHOOK_SECRET`, `NANGO_WEBHOOK_SECRET`, `HOOKDECK_WEBHOOK_SECRET`, `DROPBOX_APP_SECRET`, `SLACK_SIGNING_SECRET`, `LINEAR_WEBHOOK_SECRET` | per-ingress secrets; comma lists allow rotation. An unset secret makes its ingress answer `503 ingress_not_configured` |
 | `RELAYFILE_BASE_URL`, `RELAYFILE_INTERNAL_HMAC_SECRET` | Relayfile target and the internal HMAC secret (same Secret as the Relayfile server). Leave `RELAYFILE_BASE_URL` unset when the installation runs no Relayfile server: deliveries for bindings without their own `relayfileBaseUrl` are acknowledged with reason `relayfile_not_configured`, with no file write, retry or dead letter, and are not written later if a server is added. Startup logs `relayfile_not_configured`. The secret is still required for `ROLE=consumer` and `ROLE=all` |
 | `RELAYFILE_CONTROL_ADMIN_TOKEN` | admin bearer (comma list for rotation) |

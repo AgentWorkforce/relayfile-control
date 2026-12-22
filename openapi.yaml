@@ -22,6 +22,15 @@ paths:
   /api/v1/webhooks/github:
     post:
       summary: GitHub App webhook (x-hub-signature-256)
+      description: |
+        When GITHUB_WEBHOOK_REPOSITORY_IDS is configured, the signed payload
+        must identify an allowed repository by its numeric repository.id.
+        Filtered requests return 202 with dropped=true and reason
+        github_repository_filtered before storage. With this filter enabled,
+        Nango and Hookdeck forwards are dropped when the provider family is
+        GitHub or the x-github-event and x-github-delivery headers occur together
+        on the HTTP request or in a supported request wrapper. A custom provider
+        label without those headers may leave a GitHub forward unidentified.
       parameters:
         - { in: header, name: x-hub-signature-256, required: true, schema: { type: string, pattern: "^sha256=[a-fA-F0-9]{64}$" } }
         - { in: header, name: x-github-delivery, schema: { type: string } }
@@ -1324,7 +1333,7 @@ components:
       schema:
         type: string
   responses:
-    Ingress202: { description: "Accepted (durable), dropped (Nango without provider id) or ignored (unknown GitHub installation)", content: { application/json: { schema: { oneOf: [{ $ref: "#/components/schemas/Accepted" }, { $ref: "#/components/schemas/Dropped" }, { $ref: "#/components/schemas/Ignored" }] } } } }
+    Ingress202: { description: "Accepted (durable), dropped (missing Nango provider id or filtered GitHub repository) or ignored (unknown GitHub installation)", content: { application/json: { schema: { oneOf: [{ $ref: "#/components/schemas/Accepted" }, { $ref: "#/components/schemas/Dropped" }, { $ref: "#/components/schemas/Ignored" }] } } } }
     Ingress200: { description: "Duplicate delivery (already held), or Slack url_verification", content: { application/json: { schema: { $ref: "#/components/schemas/Duplicate" } } } }
     Ingress400: { description: "invalid_json (after a valid signature)" }
     Ingress401: { description: "invalid_signature (no further detail)" }
@@ -1355,9 +1364,14 @@ components:
       properties: { accepted: { const: true }, duplicate: { const: true } }
     Dropped:
       type: object
-      properties: { accepted: { const: true }, dropped: { const: true }, reason: { const: missing_nango_provider_identifier } }
+      required: [accepted, dropped, reason]
+      properties:
+        accepted: { const: true }
+        dropped: { const: true }
+        reason: { enum: [missing_nango_provider_identifier, github_repository_filtered] }
     Ignored:
       type: object
+      required: [accepted, ignored, reason]
       properties: { accepted: { const: true }, ignored: { const: true }, reason: { const: unknown_installation } }
     Error:
       type: object
