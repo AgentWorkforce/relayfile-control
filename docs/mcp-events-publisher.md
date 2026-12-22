@@ -1,0 +1,183 @@
+# MCP Events publisher
+
+A ChatGPT chat connected to a self-hosted relay-control can subscribe to
+provider events ("wake me when PR 12 gets a review"). relay-control matches
+subscriptions and signs the callbacks, but it does not receive provider
+webhooks. This service does. The publisher sends each verified,
+workspace-resolved event to relay-control's
+`POST /internal/v1/mcp/events/provider`.
+
+```
+GitHub / Slack / Nango ──▶ ingress (signature) ──▶ queue ──▶ Relayfile write
+                                                     └─▶ mcp-event row ──▶ relay-control ──▶ chat
+```
+
+| Event | Published from |
+|---|---|
+| `github.pull_request` | `pull_request`, `pull_request_review`, `pull_request_review_comment`, and `issue_comment` on a pull request |
+| `slack.message.created` | `message` and `app_mention`; not edits, deletions, the app's own posts or bots without an identity |
+
+Provider webhooks drive everything. Nothing polls a provider.
+
+## Which route each deployment uses
+
+| Deployment | GitHub | Slack |
+|---|---|---|
+| Self-host without Nango (what relay-control's guide means by "No Nango or Composio") | direct: `/api/v1/webhooks/github` | direct: `/api/v1/webhooks/slack` |
+| Enterprise-hosted with its own Nango | direct, even when Nango holds the connection | direct, or Nango: `/api/v1/webhooks/nango` |
+| Agent Relay Cloud | not this service; Cloud has its own ingest | not this service |
+
+**Use the direct GitHub route even with Nango.** Nango cannot check GitHub App
+webhook signatures: it rejects them unless **Allow unverified webhooks** is on,
+and then flags each forward as unverified
+([Nango: unverified webhooks](https://nango.dev/docs/guides/triggers/webhook-forwarding)).
+The publisher refuses flagged forwards (`mcp_event_unverified`), because anyone
+who learns the Nango webhook URL could have written them.
+
+Send each provider through one route. If both deliver the same GitHub event,
+relay-control still wakes the chat once.
+
+## Setup
+
+Creating secrets and changing provider or deployment settings needs the
+operator's approval.
+
+### 1. relay-control
+
+1. Deploy a build whose provider endpoint accepts `rw_` workspace ids. An
+   older one answers 400 and those events are dropped.
+2. Set `SELFHOST_MCP_EVENTS=on` and `SELFHOST_MCP_EVENTS_PUMP=on`, with hosted
+   OAuth working.
+3. Set `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or `_FILE`) to a new random value
+   of at least 32 bytes, used for nothing else. Without it the endpoint is 404.
+
+### 2. relayfile-control
+
+Upgrade every replica before setting the token: an older replica would treat a
+queued event as a webhook. Migration `0005` must be applied.
+
+| Variable | Value |
+|---|---|
+| `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or `_FILE`) | the same value as on relay-control |
+| `RELAYCONTROL_BASE_URL` | relay-control's internal URL |
+| `MCP_EVENTS_CONCURRENCY` | optional, default 2: publisher slots, separate from `CONSUMER_CONCURRENCY` |
+| `GITHUB_WEBHOOK_SECRET` | the GitHub App's webhook secret |
+| `SLACK_SIGNING_SECRET` | the Slack app's signing secret (direct route) |
+| `NANGO_WEBHOOK_SECRET` | Nango's webhook signing key, not its API key (Nango route) |
+
+The publisher is off unless the first two are both set. At startup the
+`mcp_events_publisher` log line says `enabled`, or names the `missing` one. It
+runs with the consumer (`ROLE=all` or `consumer`).
+
+Two secrets are shared with relay-control when both features are used:
+`SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (this publisher) and
+`RELAYFILE_CONTROL_BROKER_SECRET` (Flows). They must differ. Only the first is
+needed here.
+
+### 3. GitHub App
+
+On the App's settings page:
+
+- **Webhook**: Active. URL `https://<ingress host>/api/v1/webhooks/github`.
+  Secret: the value of `GITHUB_WEBHOOK_SECRET`.
+- **Repository permissions**: Pull requests, read; Issues, read (GitHub sends
+  pull request conversation comments as issue comments).
+- **Subscribe to events**: Pull request, Pull request review, Pull request
+  review comment, Issue comment.
+- Install the App on the repositories. Owners of existing installations must
+  accept added permissions.
+
+A GitHub App has one webhook URL. Repointing an App that already serves Nango
+or Cloud takes its events away from them.
+
+### 4. Slack app
+
+On the app's settings page (`api.slack.com/apps`):
+
+- **OAuth & Permissions**, bot scopes: `channels:history` (public channels),
+  `groups:history` (private channels), `im:history` (direct messages),
+  `app_mentions:read` (mentions). Reinstall the app after adding scopes.
+- **Event Subscriptions**: on. Request URL: `https://<ingress host>/api/v1/webhooks/slack`,
+  or the integration's webhook URL from Nango. Slack verifies the direct URL
+  at once, so set `SLACK_SIGNING_SECRET` first.
+- **Subscribe to bot events**: `message.channels`, `message.groups`,
+  `message.im`, `app_mention`.
+- Invite the bot to each channel a chat will subscribe to.
+
+### 5. Nango (only if Slack goes through it)
+
+- **Environment Settings > Webhook URLs**: `https://<ingress host>/api/v1/webhooks/nango`.
+- **Environment Settings > Webhooks > Signing key**: the value of
+  `NANGO_WEBHOOK_SECRET`. During a rotation list both keys, separated by a comma.
+- On the Slack integration, set the webhook secret (Slack's signing secret) so
+  Nango verifies what it forwards, and leave **Allow unverified webhooks** off.
+- **Integrations > Slack > Webhooks**: copy this URL into Slack's Request URL.
+
+Nango sends every integration's webhooks to the environment's URL. Only Slack
+messages and GitHub pull request activity are published.
+
+### 6. Bindings
+
+A binding maps a provider connection to a workspace. Without one a delivery is
+acknowledged and ignored. Import each on the internal admin listener:
+
+```sh
+curl -fsS -X POST http://127.0.0.1:3101/api/v1/admin/bindings \
+  -H "Authorization: Bearer $RELAYFILE_CONTROL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"workspaceId":"rw_0a1b2c3d","provider":"github","connectionId":"github-acme","nativeIds":{"installation_id":"12345678"}}'
+
+curl -fsS -X POST http://127.0.0.1:3101/api/v1/admin/bindings \
+  -H "Authorization: Bearer $RELAYFILE_CONTROL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"workspaceId":"rw_0a1b2c3d","provider":"slack","connectionId":"slack-acme","nativeIds":{"team_id":"T0123456"}}'
+```
+
+- `workspaceId` is the workspace's `rw_` id. relay-control maps it to its own
+  workspace (`workspaces.cloud_relay_workspace_id`, or
+  `relaycast_workspace_id`). An id it does not know, or that matches two
+  workspaces, drops the event.
+- `nativeIds` is what the direct routes match: the GitHub installation id, the
+  Slack team id. With Nango, `connectionId` must be Nango's connection id.
+- One GitHub installation bound to several workspaces is published to each. A
+  Slack team should have one binding: only the first one found is used.
+
+## Check that it works
+
+1. In ChatGPT, subscribe the chat to a pull request or a Slack channel **id**.
+2. Comment on the pull request, or post in the channel.
+3. The consumer logs `consume_outcome` with `kind: "mcp-event"`,
+   `reason: "mcp_event_published"` and `mcpDeliveriesQueued: 1`. A count of 0
+   means relay-control took the event but no active subscription matched.
+4. The chat wakes.
+
+Slack webhooks carry no channel name, and this service has no Slack token to
+look one up, so subscribe with the channel id (`C…`).
+
+## Failures
+
+An event waits in its own lane (`mcp:<workspace>`), claimed only by the
+publisher's slots and left out of the ingress admission gate. relay-control
+being slow or down cannot delay or fail a Relayfile write or refuse a webhook.
+
+| relay-control's answer | What happens |
+|---|---|
+| 2xx | done |
+| 400, 413, 422, 404 `workspace_not_found`, or an event over 1 MiB | dropped (`ack_terminal`): a retry cannot succeed |
+| 401, 403, 404 (endpoint off) | `mcp_events_misconfigured`: retried |
+| 429, 5xx, timeout, network, anything else | retried |
+
+Retries use the queue's schedule: 60 s doubling to 15 minutes, never sooner
+than `Retry-After`, `MAX_ATTEMPTS` per cycle, then `DLQ_MAX_PRESERVATION_CYCLES`
+more cycles, then the archive. After fixing the cause, replay archived events
+with `POST /api/v1/admin/dlq/replay {"ids": [...]}`; `GET /api/v1/admin/dlq`
+lists them. Replaying is safe: relay-control delivers an event once.
+
+A workspace with `LANE_MAX_QUEUED` waiting events sheds further ones. Shed
+events, and ones the database refused, are logged as `mcp_event_not_queued`
+and are not retried.
+
+Metrics (prefix `relayfile_control_`): `mcp_events_queued`,
+`mcp_events_enqueue_total{provider,outcome}`, `mcp_events_published_total{name}`,
+`mcp_events_request_seconds{name}`, and `consume_total{queue="mcp-events"}`.
+
+To turn it off, unset the token and restart. Events already waiting stay
+queued and are published if it is turned on again.

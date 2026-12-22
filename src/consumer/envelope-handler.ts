@@ -6,12 +6,13 @@ import { dedupeKey, relayfileEnvelopeId, type EnvelopeRow } from "../envelope/mo
 import { laneHash, type Logger } from "../observability/log.ts";
 import type { Metrics } from "../observability/metrics.ts";
 import { claim, completeClaim, failClaim } from "../queue/claims.ts";
-import { readPayload } from "../queue/store.ts";
+import { enqueueMcpEvent, readPayload } from "../queue/store.ts";
+import { isMcpEventCandidate } from "../mcp-events/events.ts";
 import { type RelayfileClient, TerminalHandlerError, type WebhookEnvelopeBody } from "../relayfile/client.ts";
 import { envelopePolicy } from "./policy.ts";
 
 export type HandlerOutcome =
-  | { type: "ack"; reason: string; relayfileStatus?: number; relayfileOutcome?: string; relayfileMs?: number; payloadReadMs?: number }
+  | { type: "ack"; reason: string; relayfileStatus?: number; relayfileOutcome?: string; relayfileMs?: number; payloadReadMs?: number; mcpEvent?: string; mcpStatus?: number; mcpDeliveriesQueued?: number | null }
   | { type: "fanout"; workspaceIds: string[]; reason: string }
   /** Resolved to a different lane: move and requeue so the destination lane's cap and cool-down apply. */
   | { type: "relane"; workspaceId: string; reason: string };
@@ -33,6 +34,8 @@ export type HandlerContext = {
   relayfile: RelayfileClient | null;
   worker: string;
   signal: AbortSignal;
+  /** The MCP Events publisher is configured: queue candidate events for it. */
+  mcpEvents?: boolean;
 };
 
 export type EnvelopeHandler = (row: EnvelopeRow, ctx: HandlerContext) => Promise<HandlerOutcome>;
@@ -94,6 +97,28 @@ function baseUrlFor(binding: Binding | undefined, config: Config): string | null
 }
 
 /**
+ * Queue the envelope's MCP event for relay-control. Runs before the Relayfile
+ * write and independently of its outcome; a failure here is recorded and never
+ * fails the write.
+ */
+async function queueMcpEvent(row: EnvelopeRow, ctx: HandlerContext, workspaceId: string, binding: Binding | undefined): Promise<void> {
+  if (!ctx.mcpEvents || !isMcpEventCandidate(row)) return;
+  let outcome: string;
+  let errorName: string | undefined;
+  try {
+    // The binding's connection: a direct Slack delivery names only its team.
+    outcome = await enqueueMcpEvent(ctx.db, row, { workspaceId, connectionId: binding?.connection_id ?? row.connection_id, maxQueued: ctx.config.LANE_MAX_QUEUED });
+  } catch (error) {
+    outcome = "failed";
+    errorName = error instanceof Error ? error.name : "unknown";
+  }
+  ctx.metrics.inc("mcp_events_enqueue_total", { provider: providerFamily(row.provider), outcome });
+  if (outcome === "shed" || outcome === "failed") {
+    ctx.logger.event("mcp_event_not_queued", { area: "mcp-events", requestId: row.request_id, laneHash: laneHash(workspaceId), provider: row.provider, reason: outcome, errorName });
+  }
+}
+
+/**
  * PR 1 handler: resolve the workspace (§5), then deliver the envelope to
  * Relayfile `/v1/internal/webhook-envelopes` (§6.1). Provider-writes and the
  * record writer are PR 2.
@@ -130,6 +155,8 @@ export const forwardEnvelope: EnvelopeHandler = async (row, ctx) => {
     workspaceId = first;
     binding = resolution.bindings.find((b) => b.workspace_id === workspaceId);
   }
+
+  await queueMcpEvent(row, ctx, workspaceId, binding);
 
   const baseUrl = baseUrlFor(binding, ctx.config);
 

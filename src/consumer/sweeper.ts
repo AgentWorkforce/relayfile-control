@@ -68,6 +68,7 @@ export class Sweeper {
     metrics.set("cooldown_lanes", (await cooldowns.list()).length);
     depth.invalidate();
     metrics.set("envelopes_queued", await depth.global());
+    metrics.set("mcp_events_queued", await depth.mcpEvents());
     metrics.set("queue_oldest_age_seconds", await depth.oldestAgeSeconds());
     metrics.replaceGauge(
       "lane_queued",

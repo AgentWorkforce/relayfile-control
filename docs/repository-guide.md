@@ -68,6 +68,14 @@ a queue retry that honours Retry-After (cap 86 400 s). Opt-in switches:
 
 Secrets are never logged: the startup line reports each one only as `set` or `unset`.
 
+## MCP Events publisher
+
+With `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` and `RELAYCONTROL_BASE_URL` set, the
+consumer also publishes verified GitHub and Slack events to relay-control,
+which wakes the ChatGPT chats subscribed to them. It is off by default and
+isolated from the Relayfile write lane. Provider setup, bindings, retries and
+troubleshooting are in [the publisher runbook](mcp-events-publisher.md).
+
 ## Flows API
 
 The dashboard's **Flows → Connections** inspector uses relay-control's provider

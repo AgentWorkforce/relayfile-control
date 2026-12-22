@@ -155,6 +155,14 @@ export const ConfigSchema = z.object({
   ENTITLEMENT_REFRESH_SECONDS: int(300, 5, 86_400),
   ENTITLEMENT_GRACE_SECONDS: int(86_400, 0, 30 * 86_400),
 
+  // MCP Events publisher (docs/mcp-events-publisher.md).
+  /**
+   * The value of the same name on relay-control (at least 32 bytes). With
+   * RELAYCONTROL_BASE_URL it turns on publishing verified provider events.
+   */
+  SELFHOST_MCP_PROVIDER_EVENTS_TOKEN: longSecret,
+  MCP_EVENTS_CONCURRENCY: int(2, 1, 64),
+
   // Flows API (README "Flows API").
   /**
    * This service's public origin. Sent as `aud` when introspecting
@@ -214,6 +222,7 @@ export const ConfigSchema = z.object({
     "RELAYFILE_CONTROL_BROKER_SECRET",
     "RELAYFILE_CONTROL_TELEMETRY_SECRET",
     "RELAYFILE_CONTROL_RUNTIME_VERIFY_SECRET",
+    "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN",
   ] as const;
   distinct.forEach((key, index) => {
     const value = c[key];
@@ -255,6 +264,7 @@ export type Config = z.infer<typeof ConfigSchema>;
 
 /** Secrets that may also be given as a file path in `<NAME>_FILE`. */
 export const FILE_SECRETS = [
+  "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN",
   "RELAYCONTROL_INTROSPECT_SECRET",
   "RELAYFILE_CONTROL_BROKER_SECRET",
   "RELAYFILE_CONTROL_TELEMETRY_SECRET",
@@ -306,6 +316,7 @@ const SECRET_KEYS = new Set<keyof Config>([
   "RELAYCONTROL_SERVICE_TOKEN",
   "RELAYCONTROL_LICENSE_DOC",
   "DATABASE_URL",
+  "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN",
   "RELAYCONTROL_INTROSPECT_SECRET",
   "RELAYFILE_CONTROL_BROKER_SECRET",
   "RELAYFILE_CONTROL_TELEMETRY_SECRET",

@@ -97,6 +97,41 @@ export async function insertEnvelope(db: Db, input: NewEnvelope): Promise<Insert
   });
 }
 
+// ------------------------------------------------------------ MCP Events lane
+
+/** Own lanes, so publishing never shares a workspace's per-lane cap, cool-down or depth with its Relayfile writes. */
+const MCP_LANE_PREFIX = "mcp:";
+
+/**
+ * Queue the MCP event of one resolved envelope as a child row. The id is
+ * derived from the envelope's, so a retried or replayed envelope never queues
+ * it twice (an archived copy is replayed itself, not re-created). Past
+ * `maxQueued` rows for the workspace the event is shed.
+ */
+export async function enqueueMcpEvent(
+  db: Queryable,
+  parent: EnvelopeRow,
+  input: { workspaceId: string; connectionId: string | null; maxQueued: number },
+): Promise<"queued" | "duplicate" | "shed"> {
+  const lane = `${MCP_LANE_PREFIX}${input.workspaceId}`;
+  const depth = await db.query<{ queued: number }>("SELECT queued::int AS queued FROM lane_queue_depth WHERE lane = $1", [lane]);
+  if ((depth.rows[0]?.queued ?? 0) >= input.maxQueued) return "shed";
+  const r = await db.query(
+    `INSERT INTO webhook_envelopes
+      (id, parent_id, kind, ingress, provider, request_id, delivery_id, has_provider_delivery_id, event_type,
+       connection_id, native_ids, headers, payload, payload_blob_id, payload_sha256, payload_bytes, received_at,
+       workspace_id, lane, state, visible_at)
+     SELECT $1, id, 'mcp-event', ingress, provider, request_id, delivery_id, has_provider_delivery_id, event_type,
+            $4, native_ids, headers, payload, payload_blob_id, payload_sha256, payload_bytes, received_at,
+            $2, $3, 'queued', now()
+       FROM webhook_envelopes
+      WHERE id = $5 AND NOT EXISTS (SELECT 1 FROM webhook_dlq_archive WHERE id = $1)
+     ON CONFLICT (id) DO NOTHING`,
+    [`mcp_${parent.id}`, input.workspaceId, lane, input.connectionId, parent.id],
+  );
+  return r.rowCount > 0 ? "queued" : "duplicate";
+}
+
 // ------------------------------------------------------------ queue depth (§6.4)
 
 export class QueueDepth {
@@ -112,14 +147,24 @@ export class QueueDepth {
     return rows[0]?.queued ?? 0;
   }
 
-  /** SUM of the per-lane counters, cached in-process for `cacheMs`. */
+  /**
+   * SUM of the webhook lanes' counters, cached in-process for `cacheMs`. MCP
+   * Events lanes are left out: relay-control being down must not make ingress
+   * refuse webhooks.
+   */
   async global(): Promise<number> {
     const t = this.now();
     if (this.globalCache && t - this.globalCache.at < this.cacheMs) return this.globalCache.value;
-    const { rows } = await this.db.query<{ total: number }>("SELECT COALESCE(sum(queued), 0)::int AS total FROM lane_queue_depth");
+    const { rows } = await this.db.query<{ total: number }>("SELECT COALESCE(sum(queued), 0)::int AS total FROM lane_queue_depth WHERE NOT starts_with(lane, $1)", [MCP_LANE_PREFIX]);
     const value = rows[0]?.total ?? 0;
     this.globalCache = { value, at: t };
     return value;
+  }
+
+  /** Events waiting to be published to relay-control. */
+  async mcpEvents(): Promise<number> {
+    const { rows } = await this.db.query<{ total: number }>("SELECT COALESCE(sum(queued), 0)::int AS total FROM lane_queue_depth WHERE starts_with(lane, $1)", [MCP_LANE_PREFIX]);
+    return rows[0]?.total ?? 0;
   }
 
   invalidate(): void {
@@ -134,7 +179,7 @@ export class QueueDepth {
           [lane],
         )
       : await this.db.query<{ age: number | null }>(
-          "SELECT EXTRACT(EPOCH FROM (now() - min(visible_at)))::float8 AS age FROM webhook_envelopes WHERE state = 'queued' AND visible_at <= now()",
+          "SELECT EXTRACT(EPOCH FROM (now() - min(visible_at)))::float8 AS age FROM webhook_envelopes WHERE state = 'queued' AND visible_at <= now() AND kind <> 'mcp-event'",
         );
     return Math.max(0, Number(rows[0]?.age ?? 0));
   }
@@ -156,6 +201,8 @@ export type ClaimOptions = {
   perLaneMax: number;
   /** COOLDOWN_ENABLED. When false, rows armed earlier no longer block claiming. Default true. */
   cooldownEnabled?: boolean;
+  /** Which rows to claim: received webhooks (default) or events to publish to relay-control. */
+  queue?: "webhooks" | "mcp-events";
   /** How many candidate lanes to try before giving up this round. */
   maxLaneTries?: number;
 };
@@ -179,9 +226,10 @@ export async function claimNext(db: Db, opts: ClaimOptions): Promise<EnvelopeRow
                               WHERE state = 'leased' GROUP BY lane
                              HAVING count(*) >= $1)
             AND NOT (lane = ANY($2::text[]))
+            AND (kind = 'mcp-event') = $4::boolean
           ORDER BY visible_at, received_at
           FOR UPDATE SKIP LOCKED LIMIT 1`,
-        [opts.perLaneMax, skip, opts.cooldownEnabled ?? true],
+        [opts.perLaneMax, skip, opts.cooldownEnabled ?? true, opts.queue === "mcp-events"],
       );
       const candidate = pick.rows[0];
       if (!candidate) return null;

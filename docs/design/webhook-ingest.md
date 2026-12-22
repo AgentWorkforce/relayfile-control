@@ -457,6 +457,16 @@ laneHash, queued, retryAfterSeconds}`. Cloud's admission gate was a
 fail-closed run-id switch; this replaces it with a measured gate (**FIX**).
 The switch form is kept as `INGRESS_PAUSED=1` for operators.
 
+### 6.5 MCP Events lane
+
+A resolved envelope that carries a subscribable provider event also queues a
+child row (`kind = 'mcp-event'`, lane `mcp:<workspace>`), which a separate
+consumer publishes to relay-control ([runbook](../mcp-events-publisher.md)).
+It uses this queue's leases, retry, DLQ and replay, but its own slots and
+lanes, and it is not counted by the §6.4 gate. relay-control owns
+subscriptions, filters and dedupe; this is not the agent dispatch ruled out in
+§7.
+
 ## 7. Record writer (port of `record-writer.ts` semantics + cloud#6176)
 
 Scope: GitHub issues and pull requests, Linear and Jira normalised batches,
