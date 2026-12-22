@@ -50,7 +50,7 @@ operator's approval.
 ### 1. relay-control
 
 1. Deploy a build whose provider endpoint accepts `rw_` workspace ids
-   (AgentWorkforce/relay-control#590). An older one answers 400 and those events are dropped.
+   (AgentWorkforce/relay-control#595). An older one answers 400 and those events are dropped.
 2. Set `SELFHOST_MCP_EVENTS=on` and `SELFHOST_MCP_EVENTS_PUMP=on`, with hosted
    OAuth working.
 3. Set `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or `_FILE`) to a new random value
@@ -164,7 +164,7 @@ curl -fsS -X POST http://127.0.0.1:3101/api/v1/admin/bindings \
   its Cloud id (`workspaces.cloud_relay_workspace_id` in relay-control). For one
   created on this installation, use `rw_` followed by relay-control's workspace
   id, for example `rw_7d9f0c52-3b1e-4c1a-9a55-0e6f4b8a2c11`; this needs a build
-  with AgentWorkforce/relay-control#590. An id relay-control does not know, or
+  with AgentWorkforce/relay-control#595. An id relay-control does not know, or
   that matches two workspaces, drops the event.
 - `nativeIds` is what the direct routes match: the GitHub installation id, the
   Slack team id. With Nango, `connectionId` must be Nango's connection id.
