@@ -5,3 +5,5 @@ The control service receives changes from connected tools and manages workflow d
 ## Get started
 
 See the [repository guide](docs/repository-guide.md) for service seams, configuration and development.
+
+With no licence document configured, the installation counts as entitled and accepts webhooks.

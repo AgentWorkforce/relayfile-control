@@ -143,11 +143,12 @@ export const ConfigSchema = z.object({
 
   // §11 entitlement.
   /**
-   * relay-control's URL (entitlement, introspection and the Flows credential
-   * broker). An absolute http(s) URL; with FLOWS_ENABLED it must be a bare
+   * relay-control's URL (introspection, the Flows credential broker and the
+   * MCP Events publisher). An absolute http(s) URL; with FLOWS_ENABLED it must be a bare
    * origin (see parseOrigin) and is normalized to it. Checked in superRefine.
    */
   RELAYCONTROL_BASE_URL: optional,
+  /** Ignored, with one log line: the online licence check was removed (issue #28). Still read so an old setting is reported. */
   RELAYCONTROL_SERVICE_TOKEN: optional,
   RELAYCONTROL_LICENSE_DOC: optional,
   RELAYCONTROL_LICENSE_FILE: optional,

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as edSign } from "node:crypto";
 import { describe, it } from "node:test";
-import { LICENSE_SIGNATURE_PREFIX, RefreshingEntitlement, parseLicensePublicKey, verifyLicenseForRelayfile } from "../src/entitlement/entitlement.ts";
-import { listen } from "./support/harness.ts";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { testConfig } from "../src/config.ts";
+import { entitlementFromConfig, LICENSE_SIGNATURE_PREFIX, RefreshingEntitlement, UNCONFIGURED_REASON, parseLicensePublicKey, verifyLicenseForRelayfile } from "../src/entitlement/entitlement.ts";
+import { MemoryLogger } from "../src/observability/log.ts";
 
 // Key pair generated at test time only; never committed.
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -54,49 +58,68 @@ describe("RefreshingEntitlement", () => {
     assert.equal(typeof s.checkedAt, "string");
     assert.equal(s.lastGoodAt, null);
   });
-  it("a bare relaycontrol base URL (Flows) does not configure entitlement", async () => {
-    const e = new RefreshingEntitlement({ relaycontrolBaseUrl: "http://127.0.0.1:9", graceSeconds: 60 });
-    assert.equal(e.configured, false);
-    assert.deepEqual([(await e.refresh()).entitled, e.status().source], [true, "unconfigured"]);
-  });
-  it("a configured source still gates: not entitled before refresh and on a bad answer", async () => {
-    const token = new RefreshingEntitlement({ serviceToken: "fixture-service-token", graceSeconds: 60 });
-    assert.equal(token.configured, true);
-    assert.equal(token.isEntitled(), false);
-    assert.equal(token.status().reason, "not_checked");
-    const s = await token.refresh();
-    assert.deepEqual([s.entitled, s.source, s.reason], [false, null, "relaycontrol_base_url_missing"]);
+  it("a configured document still gates: not entitled before refresh, or when it cannot be checked", async () => {
     const file = new RefreshingEntitlement({ licenseFile: "/nonexistent/relayfile.licence", publicKey: rawPub, graceSeconds: 60 });
     assert.equal(file.configured, true);
+    assert.deepEqual([file.isEntitled(), file.status().reason], [false, "not_checked"]);
     assert.deepEqual([(await file.refresh()).entitled, file.status().reason], [false, "license_file_unreadable"]);
     const doc = new RefreshingEntitlement({ licenseDocument: licence(good), graceSeconds: 60 });
     assert.deepEqual([(await doc.refresh()).entitled, doc.status().reason], [false, "license_public_key_missing"]);
   });
-  it("relaycontrol capability (fake server), bearer sent, outage covered by grace, definitive no ends it", async () => {
-    let mode: "yes" | "down" | "no" = "yes";
-    const auth: string[] = [];
-    const srv = await listen((req, res) => {
-      auth.push(String(req.headers.authorization));
-      if (mode === "down") {
-        res.writeHead(503);
-        return res.end();
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ status: "valid", capabilities: { relayfile: mode === "yes" } }));
-    });
-    let now = 1_000_000;
-    const e = new RefreshingEntitlement({ relaycontrolBaseUrl: srv.url, serviceToken: "fixture-service-token", graceSeconds: 100, now: () => now });
-    assert.equal((await e.refresh()).source, "relaycontrol");
-    assert.equal(auth[0], "Bearer fixture-service-token");
-    mode = "down";
-    now += 50_000;
-    assert.deepEqual([(await e.refresh()).entitled, e.status().source], [true, "grace"]);
-    now += 60_000;
-    assert.equal((await e.refresh()).entitled, false, "grace expired");
-    mode = "yes";
-    await e.refresh();
-    mode = "no";
-    assert.equal((await e.refresh()).entitled, false, "definitive not-entitled ends grace");
-    await srv.close();
+  it("grace covers a missing or empty licence file until it expires; a refusal ends it for good", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "licence-"));
+    const file = path.join(dir, "licence");
+    try {
+      await writeFile(file, licence(good));
+      let now = Date.parse("2026-06-01T00:00:00Z");
+      const e = new RefreshingEntitlement({ licenseFile: file, publicKey: rawPub, graceSeconds: 100, now: () => now });
+      const check = async () => { const s = await e.refresh(); return [s.entitled, s.source, s.reason]; };
+      assert.deepEqual(await check(), [true, "license_document", "license_document_valid"]);
+      now += 50_000;
+      await writeFile(file, "");
+      assert.deepEqual(await check(), [true, "grace", "license_file_empty"]);
+      await rm(file);
+      assert.deepEqual(await check(), [true, "grace", "license_file_unreadable"]);
+      now += 60_000;
+      assert.deepEqual(await check(), [false, null, "license_file_unreadable"], "grace expired");
+      await writeFile(file, licence(good));
+      assert.equal((await check())[0], true);
+      await writeFile(file, licence({ ...good, features: ["flows"] }));
+      assert.deepEqual(await check(), [false, null, "license_missing_feature"]);
+      await rm(file);
+      assert.deepEqual(await check(), [false, null, "license_file_unreadable"], "an outage after a refusal stays refused");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
+});
+
+describe("entitlement from configuration (issue #28)", () => {
+  const token = { RELAYCONTROL_SERVICE_TOKEN: "fixture-service-token", RELAYCONTROL_BASE_URL: "http://127.0.0.1:9" };
+  const document = (claims = good) => ({ RELAYCONTROL_LICENSE_DOC: licence(claims), RELAYCONTROL_LICENSE_PUBLIC_KEY: rawPub });
+  const expired = { ...good, expires_at: "2020-01-01T00:00:00Z" };
+  const rows: [string, Parameters<typeof testConfig>[0], boolean, string][] = [
+    ["nothing set", {}, true, UNCONFIGURED_REASON],
+    ["only relay-control's URL, as Flows need", { RELAYCONTROL_BASE_URL: token.RELAYCONTROL_BASE_URL }, true, UNCONFIGURED_REASON],
+    ["service token and URL", token, true, UNCONFIGURED_REASON],
+    ["service token without a URL", { RELAYCONTROL_SERVICE_TOKEN: token.RELAYCONTROL_SERVICE_TOKEN }, true, UNCONFIGURED_REASON],
+    ["valid document", document(), true, "license_document_valid"],
+    ["valid document and service token", { ...document(), ...token }, true, "license_document_valid"],
+    ["expired document", document(expired), false, "license_expired"],
+    ["expired document and service token", { ...document(expired), ...token }, false, "license_expired"],
+    ["document without the relayfile feature", document({ ...good, features: ["flows"] }), false, "license_missing_feature"],
+    ["document without a public key", { RELAYCONTROL_LICENSE_DOC: licence(good) }, false, "license_public_key_missing"],
+  ];
+  for (const [name, env, entitled, reason] of rows) {
+    it(`${name} → ${entitled ? "entitled" : "not entitled"}`, async () => {
+      const logger = new MemoryLogger();
+      const e = entitlementFromConfig(testConfig(env), logger);
+      await e.refresh();
+      const s = await e.refresh();
+      assert.deepEqual([s.entitled, s.reason], [entitled, reason]);
+      const ignored = logger.named("setting_ignored");
+      assert.equal(ignored.length, env?.RELAYCONTROL_SERVICE_TOKEN ? 1 : 0, "logged once, only when the token is set");
+      assert.ok(!JSON.stringify(ignored).includes("fixture-service-token"), "the value is never logged");
+    });
+  }
 });
