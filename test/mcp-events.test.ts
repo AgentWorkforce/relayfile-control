@@ -430,6 +430,17 @@ describe("MCP Events publisher: dispositions", () => {
     await s.done();
   });
 
+  it("a long description is shortened to fit the limit and sent", async () => {
+    const s = await setup();
+    await github(s, pull({ pull_request: { number: 5, title: "Fix", body: "😀\n".repeat(50_000) } }));
+    await s.drain();
+    const [event] = s.control.events as [McpProviderEvent];
+    assert.equal(event.name, "github.pull_request");
+    const bytes = Buffer.byteLength(JSON.stringify(event.detail));
+    assert.ok(bytes > 60_000 && bytes <= 65_536, `${bytes} bytes`);
+    await s.done();
+  });
+
   it("an event whose detail is over the limit is terminal without being sent", async () => {
     const s = await setup();
     await github(s, pull({ pull_request: { number: 5, title: "x".repeat(70_000) } }));
