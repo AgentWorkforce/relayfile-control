@@ -50,6 +50,8 @@ function answer(body: any): FakeResponse {
 
 async function fakeRelayControl(respond?: (n: number) => FakeResponse | undefined) {
   const events: McpProviderEvent[] = [];
+  /** Every event sent, accepted or not. */
+  const sent: McpProviderEvent[] = [];
   let attempts = 0;
   const server = await listen(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -61,14 +63,15 @@ async function fakeRelayControl(respond?: (n: number) => FakeResponse | undefine
     };
     if (req.method !== "POST" || req.url !== PROVIDER_EVENTS_PATH) return reply({ status: 404, body: { error: "not_found" } });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return reply({ status: 401, body: { error: "unauthorized" } });
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    sent.push(body);
     const scripted = respond?.(attempts);
     if (scripted) return reply(scripted);
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     const result = answer(body);
     if (result.status === 202) events.push(body);
     reply(result);
   });
-  return { url: server.url, events, attempts: () => attempts, close: server.close };
+  return { url: server.url, events, sent, attempts: () => attempts, close: server.close };
 }
 
 async function setup(opts: { control?: (n: number) => FakeResponse | undefined; relayfile?: () => FakeResponse; token?: string; enabled?: boolean; cfg?: Partial<Record<keyof Config, string>> } = {}) {
@@ -276,6 +279,50 @@ describe("MCP Events publisher: signed webhook to relay-control", () => {
     await s.drain();
     assert.equal(s.files.requests.length, 1);
     assert.equal((await s.rows(true)).length, 0);
+    await s.done();
+  });
+});
+
+describe("MCP Events publisher: event time", () => {
+  const ARRIVED = "2026-12-01T08:00:00.000Z";
+  const base = { installation: { id: 7 }, repository: { full_name: "acme/app" }, sender: { login: "octo" } };
+  const branch = (deleted: boolean) => {
+    const [before, after] = deleted ? ["a".repeat(40), "0".repeat(40)] : ["0".repeat(40), "a".repeat(40)];
+    return { ...base, ref: "refs/heads/feat/x", before, after, created: !deleted, deleted };
+  };
+  // As if the webhook had waited in the queue since then.
+  const arrivedLongAgo = (s: Setup) => s.db.query("UPDATE webhook_envelopes SET received_at = $1", [ARRIVED]);
+
+  it("an event without a provider time carries its webhook's arrival time; one with a provider time keeps it", async () => {
+    const s = await setup();
+    await github(s, branch(false), "push", "d-created");
+    await github(s, branch(true), "push", "d-deleted");
+    await github(s, pull(), "pull_request", "d-pull");
+    await github(s, pull({ action: "submitted", review: { id: 1, state: "approved", user: { login: "octo" }, submitted_at: "2026-12-20T00:00:00Z" } }), "pull_request_review", "d-review");
+    await arrivedLongAgo(s);
+    await s.drain();
+    assert.deepEqual(s.control.events.map((e) => [e.sourceId, e.occurredAt]).sort(), [
+      ["github:d-created", ARRIVED], ["github:d-deleted", ARRIVED],
+      ["github:d-pull", "2026-12-22T00:00:00.000Z"], ["github:d-review", "2026-12-20T00:00:00.000Z"]]);
+    await s.done();
+  });
+
+  it("the arrival time is the same on every retry and after a replay from the archive", async () => {
+    let up = false;
+    const s = await setup({ control: () => (up ? undefined : { status: 503 }), cfg: { MAX_ATTEMPTS: "2" } });
+    await github(s, branch(false), "push", "d-created");
+    await arrivedLongAgo(s);
+    await s.drain();
+    await makeVisible(s.db);
+    await s.publisher.drain();
+    const [row] = await s.rows(true);
+    assert.equal(row!.state, "dead");
+    assert.equal((await archiveExhausted(s.db, 0)).length, 1);
+    up = true;
+    await replayArchive(s.db, { ids: [row!.id] }, "test");
+    await s.publisher.drain();
+    assert.deepEqual(s.control.sent.map((e) => [e.sourceId, e.occurredAt]), Array(3).fill(["github:d-created", ARRIVED]));
+    assert.equal(s.control.events.length, 1);
     await s.done();
   });
 });
