@@ -23,9 +23,13 @@ Provider webhooks drive everything. Nothing polls a provider.
 
 | Deployment | GitHub | Slack |
 |---|---|---|
-| Self-host without Nango (what relay-control's guide means by "No Nango or Composio") | direct: `/api/v1/webhooks/github` | direct: `/api/v1/webhooks/slack` |
-| Enterprise-hosted with its own Nango | direct, even when Nango holds the connection | direct, or Nango: `/api/v1/webhooks/nango` |
+| Self-host or enterprise-hosted (relay-control uses the customer's own OAuth apps, not Nango) | direct: `/api/v1/webhooks/github` | direct: `/api/v1/webhooks/slack` |
+| A deployment that adds its own Nango environment (optional) | direct, even when Nango holds the connection | direct, or Nango: `/api/v1/webhooks/nango` |
 | Agent Relay Cloud | not this service; Cloud has its own ingest | not this service |
+
+Notion and Jira have no direct route here, so without Nango their webhooks
+cannot reach this service. Linear has one (`/api/v1/webhooks/linear`), but only
+its Relayfile write happens: no Linear event is published to chats.
 
 **Use the direct GitHub route even with Nango.** Nango cannot check GitHub App
 webhook signatures: it rejects them unless **Allow unverified webhooks** is on,
@@ -74,7 +78,22 @@ Two secrets are shared with relay-control when both features are used:
 `RELAYFILE_CONTROL_BROKER_SECRET` (Flows). They must differ. Only the first is
 needed here.
 
+**Publish the webhook paths.** GitHub and Slack must reach
+`https://<ingress host>/api/v1/webhooks/github` and `/slack` (`/nango` too if
+used) from the internet. The Helm charts in AgentWorkforce/infra route only the
+Flows paths to this service (checked at `689d9c2`), so add a rule for the exact
+webhook paths to its port 3100, and allow the load balancer in
+`networkPolicy.ingressFrom`. A login proxy such as Cloudflare Access must not
+cover these paths: each request is authenticated by its signature. Do not
+publish the admin listener (3101). An unsigned `POST` should answer
+`401 {"error":"invalid_signature"}`; a 404 or a login redirect means the route
+is wrong, and `503 ingress_not_configured` means the secret is unset.
+
 ### 3. GitHub App
+
+This must be a GitHub App. The OAuth app relay-control uses to connect GitHub
+sends no webhooks, and a plain repository webhook carries no installation id to
+match a binding with. The App can exist only for webhooks.
 
 On the App's settings page:
 
