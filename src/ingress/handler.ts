@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "../config.ts";
 import type { Db } from "../db/db.ts";
 import type { BindingLaneCache } from "../bindings/store.ts";
-import { classify } from "../envelope/classify.ts";
+import { classify, providerFamily } from "../envelope/classify.ts";
 import { allowListHeaders, type Ingress, type NativeIds } from "../envelope/model.ts";
 import { ulid } from "../envelope/ulid.ts";
 import type { Entitlement } from "../entitlement/entitlement.ts";
@@ -182,6 +182,16 @@ export async function handleWebhook(req: IncomingMessage, res: ServerResponse, i
   if (!res.headersSent) send(res, requestId, reply);
 }
 
+// A scoped deployment accepts GitHub's direct signed body only. A forwarded
+// wrapper may carry a different repository inside the publisher's nested body.
+function inGitHubScope(ingress: Ingress, body: unknown, ids: readonly number[]): boolean {
+  if (ingress !== "github" || !body || typeof body !== "object" || Array.isArray(body)) return false;
+  if ("body" in body || "request" in body || "headers" in body || !("repository" in body)) return false;
+  const repo = body.repository;
+  if (!repo || typeof repo !== "object" || !("id" in repo)) return false;
+  return typeof repo.id === "number" && ids.includes(repo.id);
+}
+
 async function processWebhook(
   req: IncomingMessage,
   ingress: Ingress,
@@ -245,6 +255,15 @@ async function processWebhook(
     deps.metrics.inc("ingest_dropped_total", { ingress, reason: classified.reason });
     deps.logger.event("ingress_dropped", { area: "ingress", requestId, ingress, reason: classified.reason, connectionId: classified.connectionId ?? undefined });
     return { status: 202, body: { accepted: true, dropped: true, reason: classified.reason }, reason: classified.reason };
+  }
+
+  const repositoryIds = config.GITHUB_WEBHOOK_REPOSITORY_IDS;
+  if (repositoryIds && providerFamily(classified.provider) === "github" && !inGitHubScope(ingress, parsed, repositoryIds)) {
+    // Before any binding lookup, claim, payload blob, queue or delivery side effect.
+    const reason = "github_repository_filtered";
+    deps.metrics.inc("ingest_dropped_total", { ingress, reason });
+    deps.logger.event("ingress_dropped", { area: "ingress", requestId, ingress, reason });
+    return { status: 202, body: { accepted: true, dropped: true, reason }, reason };
   }
 
   let lane: string;

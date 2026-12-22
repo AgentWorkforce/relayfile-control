@@ -87,6 +87,13 @@ export const ConfigSchema = z.object({
 
   // §2.2 secrets (lists allow rotation).
   GITHUB_WEBHOOK_SECRET: secrets,
+  // Only omission disables this fence. An empty rendered value must fail startup.
+  GITHUB_WEBHOOK_REPOSITORY_IDS: z
+    .string()
+    .regex(/^[1-9][0-9]*(,[1-9][0-9]*)*$/)
+    .transform((value) => value.split(",").map(Number))
+    .refine((ids) => ids.every(Number.isSafeInteger) && new Set(ids).size === ids.length)
+    .optional(),
   NANGO_WEBHOOK_SECRET: secrets,
   HOOKDECK_WEBHOOK_SECRET: secrets,
   DROPBOX_APP_SECRET: secrets,
