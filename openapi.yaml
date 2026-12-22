@@ -26,9 +26,11 @@ paths:
         When GITHUB_WEBHOOK_REPOSITORY_IDS is configured, the signed payload
         must identify an allowed repository by its numeric repository.id.
         Filtered requests return 202 with dropped=true and reason
-        github_repository_filtered before storage. This also applies to GitHub
-        forwards on the Nango and Hookdeck routes, which are always dropped
-        when the filter is enabled.
+        github_repository_filtered before storage. With this filter enabled,
+        Nango and Hookdeck forwards are dropped when the provider family is
+        GitHub or the x-github-event and x-github-delivery headers occur together
+        on the HTTP request or in a supported request wrapper. A custom provider
+        label without those headers may leave a GitHub forward unidentified.
       parameters:
         - { in: header, name: x-hub-signature-256, required: true, schema: { type: string, pattern: "^sha256=[a-fA-F0-9]{64}$" } }
         - { in: header, name: x-github-delivery, schema: { type: string } }

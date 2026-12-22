@@ -45,9 +45,13 @@ delivery. The complete payload of an admitted event can still reference a fork.
 This applies to all GitHub events, even with the MCP publisher disabled.
 
 Missing or unlisted repositories, installation-wide events, ambiguous wrappers
-and GitHub-classified Nango or Hookdeck forwards receive HTTP 202 with
+and GitHub forwards on Nango or Hookdeck receive HTTP 202 with
 `dropped: true` and `reason: "github_repository_filtered"` before any binding
-lookup or durable write. Monitor `ingest_dropped_total` with that reason.
+lookup or durable write. The filter recognizes forwards by GitHub provider
+family or paired `x-github-event` and `x-github-delivery` headers on the HTTP
+request or in a supported request wrapper, even with a custom provider label.
+Use only the direct route for GitHub. A mislabeled forward lacking both signals
+cannot be distinguished from another provider. Monitor `ingest_dropped_total` with that reason.
 Verify a permitted delivery returns `queue: "webhook-events"` on first receipt.
 HTTP 202 alone is insufficient. Other provider families keep their usual rules.
 

@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "../config.ts";
 import type { Db } from "../db/db.ts";
 import type { BindingLaneCache } from "../bindings/store.ts";
-import { classify, providerFamily } from "../envelope/classify.ts";
+import { classify, forwardHasGitHubHeaders, providerFamily } from "../envelope/classify.ts";
 import { allowListHeaders, type Ingress, type NativeIds } from "../envelope/model.ts";
 import { ulid } from "../envelope/ulid.ts";
 import type { Entitlement } from "../entitlement/entitlement.ts";
@@ -258,7 +258,12 @@ async function processWebhook(
   }
 
   const repositoryIds = config.GITHUB_WEBHOOK_REPOSITORY_IDS;
-  if (repositoryIds && providerFamily(classified.provider) === "github" && !inGitHubScope(ingress, parsed, repositoryIds)) {
+  if (
+    repositoryIds &&
+    (providerFamily(classified.provider) === "github" ||
+      ((ingress === "nango" || ingress === "hookdeck") && forwardHasGitHubHeaders(headers, parsed))) &&
+    !inGitHubScope(ingress, parsed, repositoryIds)
+  ) {
     // Before any binding lookup, claim, payload blob, queue or delivery side effect.
     const reason = "github_repository_filtered";
     deps.metrics.inc("ingest_dropped_total", { ingress, reason });

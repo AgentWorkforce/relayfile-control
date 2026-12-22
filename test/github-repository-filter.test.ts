@@ -41,6 +41,7 @@ test("scoped GitHub verifies first and drops before persistence or deduplication
     null, {}, { repositories: [allowed.repository] }, { repository: { full_name: "org/allowed" } },
     ...[33, "11", null, [11], 11.1].map((id) => ({ ...common, repository: { id }, message: "private-marker".repeat(200) })),
     { repository: { id: 33 }, installation: { id: 999 }, pull_request: { head: { repo: { id: 11 } } } },
+    { ...allowed, headers, payload: { repository: { id: 33 } } },
     { ...allowed, body: { repository: { id: 33 } } },
     { ...allowed, request: { body: { repository: { id: 33 } } } },
   ];
@@ -54,10 +55,24 @@ test("scoped GitHub verifies first and drops before persistence or deduplication
   }
   assert.equal(app.app.metrics.counter("ingest_dropped_total", { ingress: "github", reason }), cases.length * 2);
   assert.doesNotMatch(JSON.stringify(app.logger.events), /private-marker/);
-  const wrapped = JSON.stringify({ type: "forward", from: "GitHub-relay", payload: allowed });
+  const excluded = { repository: { id: 33 } };
+  const nested = { headers: { "X-GitHub-Event": "push", "X-GITHUB-DELIVERY": "wrapped" }, body: excluded };
   for (const path of ["/api/v1/webhooks/nango", "/cloud/api/v1/webhooks/hookdeck"]) {
-    const result = await app.post(path, wrapped, { ...sign.nango(wrapped), ...sign.hookdeckLegacy(wrapped) });
-    assert.deepEqual(result.json, dropped);
+    const forwards: [object, Record<string, string>][] = [
+      [{ type: "forward", from: "GitHub-relay", payload: allowed }, {}],
+      [allowed, headers], // raw allowed GitHub body, but not the direct route
+      [{ type: "forward", from: "github_app", payload: excluded }, headers],
+      [{ type: "forward", from: "my-github", payload: excluded }, headers],
+      [{ type: "forward", from: "acme", payload: excluded }, headers],
+      [{ type: "forward", from: "acme", payload: nested }, {}],
+      [{ type: "forward", from: "acme", payload: { request: nested } }, {}],
+    ];
+    for (const [body, forwardedHeaders] of forwards) {
+      const raw = JSON.stringify(body);
+      const result = await app.post(path, raw, { ...forwardedHeaders, ...sign.nango(raw), ...sign.hookdeckLegacy(raw) });
+      assert.equal(result.status, 202);
+      assert.deepEqual(result.json, dropped);
+    }
   }
   for (const table of ["webhook_envelopes", "webhook_payload_blobs", "webhook_delivery_claims"]) {
     assert.deepEqual((await app.db.query(`SELECT 1 FROM ${table}`)).rows, []);
@@ -69,5 +84,6 @@ test("scoped GitHub verifies first and drops before persistence or deduplication
     assert.equal((await app.post(path, raw, signed)).json.duplicate, true);
   }
   const slack = JSON.stringify({ type: "forward", from: "slack", payload: {} });
-  assert.equal((await app.post("/api/v1/webhooks/nango", slack, sign.nango(slack))).json.queue, "webhook-events");
+  const partial = { ...sign.nango(slack), "x-github-event": "push" };
+  assert.equal((await app.post("/api/v1/webhooks/nango", slack, partial)).json.queue, "webhook-events");
 });
