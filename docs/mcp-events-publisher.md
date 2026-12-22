@@ -250,12 +250,15 @@ being slow or down cannot delay or fail a Relayfile write or refuse a webhook.
 | 429, 5xx, timeout, network, anything else | retried |
 
 Retries use the queue's schedule: 60 s doubling to 15 minutes, never sooner
-than `Retry-After`, `MAX_ATTEMPTS` per cycle, then `DLQ_MAX_PRESERVATION_CYCLES`
-more cycles, then the archive. After fixing the cause, replay archived events
-with `POST /api/v1/admin/dlq/replay {"ids": [...]}`; `GET /api/v1/admin/dlq`
-lists them. relay-control delivers an event once for 7 days. The archive keeps
-events longer (14 days by default), so replaying one older than 7 days can wake
-a chat a second time.
+than `Retry-After`, `MAX_ATTEMPTS` per cycle, then
+`DLQ_MAX_PRESERVATION_CYCLES` more cycles, then the archive. The 24-hour rule
+covers only `unknown_event`: if relay-control is also unreachable or answers
+5xx during its upgrade, an event that has used up `MAX_ATTEMPTS` goes through
+those cycles instead. After fixing the cause, replay archived events with `POST
+/api/v1/admin/dlq/replay {"ids": [...]}`; `GET /api/v1/admin/dlq` lists them.
+relay-control delivers an event once for 7 days. The archive keeps events
+longer (14 days by default), so replaying one older than 7 days can wake a chat
+a second time.
 
 A workspace with `LANE_MAX_QUEUED` waiting events sheds further ones. Shed
 events, and ones the database refused, are logged as `mcp_event_not_queued`

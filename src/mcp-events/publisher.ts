@@ -110,7 +110,7 @@ export function publishMcpEvent(client: McpEventsClient): EnvelopeHandler {
     const payload = await readPayload(ctx.db, row, ctx.config.PAYLOAD_READ_TIMEOUT_MS);
     // relay-control trusts this service for provider verification, so an unproven event stops here.
     if (isUnverifiedForward(row, payload)) throw new TerminalHandlerError("mcp_event_unverified", null);
-    let event: Pick<McpProviderEvent, "name" | "sourceId"> | undefined;
+    let event: McpEventRefusedError["event"] | undefined;
     try {
       let result = { status: 0, queued: null as number | null };
       // A retry sends every event again: relay-control wakes a chat once per sourceId.

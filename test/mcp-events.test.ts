@@ -430,6 +430,27 @@ describe("MCP Events publisher: dispositions", () => {
     await s.done();
   });
 
+  it("an event whose detail is over the limit is terminal without being sent", async () => {
+    const s = await setup();
+    await github(s, pull({ pull_request: { number: 5, title: "x".repeat(70_000) } }));
+    await s.drain();
+    const [row] = await s.rows(true);
+    assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], ["done", "mcp_event_too_large", 0]);
+    assert.match(String(s.logger.named("mcp_event_refused")[0]!.reason), /detail: 65536 bytes/);
+    await s.done();
+  });
+
+  it("a size refusal from the package's own normalizer is terminal, not retried", async (t) => {
+    const s = await setup();
+    t.mock.method(MCP_EVENT_REGISTRY.get("github.pull_request")!.declaration, "normalize", async () => { throw new RangeError("detail: 65536 bytes"); });
+    await github(s, pull());
+    await s.drain();
+    const [row] = await s.rows(true);
+    assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], ["done", "mcp_event_too_large", 0]);
+    assert.equal(s.logger.named("mcp_event_refused")[0]!.name, "github.pull_request");
+    await s.done();
+  });
+
   it("an event relay-control refuses is logged with its name and identity", async () => {
     const s = await setup({ control: () => ({ status: 413, body: { error: "event_too_large" } }) });
     await github(s, pull());

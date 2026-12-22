@@ -201,7 +201,7 @@ function sourceFrom(row: Parameters<typeof slackSource>[0], payload: unknown): S
 
 /** An event no retry can make acceptable. Names it, so an operator can find it. */
 export class McpEventRefusedError extends TerminalHandlerError {
-  constructor(code: string, readonly event: Pick<McpProviderEvent, "name" | "sourceId">, reason: string) {
+  constructor(code: string, readonly event: { name: string; sourceId: string | null }, reason: string) {
     super(code, null, reason);
   }
 }
@@ -221,34 +221,36 @@ export async function mcpProviderEventsFrom(
   const events: McpProviderEvent[] = [];
   for (const entry of MCP_EVENT_REGISTRY.list()) {
     if (entry.providerId !== source.provider || !entry.sourceWebhookTypes.some((type) => type === source.eventType || type === family(source.eventType))) continue;
-    // The connection is the binding's, whichever route the webhook took, so both routes give a Slack message one identity.
-    const occurrence = await entry.declaration.normalize({ workspaceId, connectionId: row.connection_id, eventType: source.eventType, payload: source.payload, deliveryId: source.deliveryId });
-    if (!occurrence) continue;
-    const event = { name: entry.name, sourceId: occurrence.sourceId };
-    let projected: ReturnType<typeof entry.projectFields>;
+    let sourceId: string | null = null;
     try {
-      projected = entry.projectFields(occurrence.data, occurrence);
+      // The connection is the binding's, whichever route the webhook took, so both routes give a Slack message one identity.
+      const occurrence = await entry.declaration.normalize({ workspaceId, connectionId: row.connection_id, eventType: source.eventType, payload: source.payload, deliveryId: source.deliveryId });
+      if (!occurrence) continue;
+      ({ sourceId } = occurrence);
+      const { fields, truncated } = entry.projectFields(occurrence.data, occurrence);
+      const detail = entry.declaration.detail(occurrence);
+      const limit = exceededMcpEventDetailLimit(detail);
+      if (limit) throw new RangeError(limit);
+      events.push({
+        version: 2,
+        catalogVersion: MCP_EVENT_CATALOG_VERSION,
+        name: entry.name,
+        provider: entry.providerId,
+        workspaceId,
+        sourceId,
+        ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
+        occurredAt: occurrence.occurredAt?.toISOString() ?? null,
+        fields,
+        summary: entry.declaration.summarize(occurrence),
+        ...(truncated ? { truncated: true as const } : {}),
+        detail,
+      });
     } catch (error) {
-      if (error instanceof RangeError) throw new McpEventRefusedError("mcp_event_too_large", event, error.message);
-      if (error instanceof TypeError) throw new McpEventRefusedError("mcp_event_invalid", event, error.message);
+      // The package's own refusals: RangeError for a size limit, wherever it finds it, and TypeError for a reserved field.
+      if (error instanceof RangeError) throw new McpEventRefusedError("mcp_event_too_large", { name: entry.name, sourceId }, error.message);
+      if (error instanceof TypeError && sourceId) throw new McpEventRefusedError("mcp_event_invalid", { name: entry.name, sourceId }, error.message);
       throw error;
     }
-    const detail = entry.declaration.detail(occurrence);
-    const limit = exceededMcpEventDetailLimit(detail);
-    if (limit) throw new McpEventRefusedError("mcp_event_too_large", event, limit);
-    events.push({
-      version: 2,
-      catalogVersion: MCP_EVENT_CATALOG_VERSION,
-      ...event,
-      provider: entry.providerId,
-      workspaceId,
-      ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
-      occurredAt: occurrence.occurredAt?.toISOString() ?? null,
-      fields: projected.fields,
-      summary: entry.declaration.summarize(occurrence),
-      ...(projected.truncated ? { truncated: true as const } : {}),
-      detail,
-    });
   }
   return events;
 }
