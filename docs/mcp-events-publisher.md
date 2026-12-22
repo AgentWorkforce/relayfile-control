@@ -84,12 +84,13 @@ used) from the internet. With the AgentWorkforce/infra charts, list the
 providers in one place:
 
 - shared EKS load balancer: `eksIngress.flows.webhooks: [github, slack]`
-  (`agent-relay` chart 0.7.154 or later), or
+  (`agent-relay` chart 0.7.155 or later), or
   `EKS_ALB_RELAYFILE_CONTROL_WEBHOOKS=github,slack` for `eks-alb-ingress.sh`;
 - this service's own Ingress: `ingress.webhooks: [github, slack]`
   (`relayfile-control` chart 0.2.0 or later).
 
-Older charts route only the Flows paths. There, or without the charts, add a
+Both also route the `/cloud/api/v1/webhooks/…` form, which this service treats
+the same. Older charts route only the Flows paths. There, or without the charts, add a
 rule for the exact webhook paths to port 3100. Allow the load balancer in
 `networkPolicy.ingressFrom`. A login proxy such as Cloudflare Access must not
 cover these paths: each request is authenticated by its signature. Do not
