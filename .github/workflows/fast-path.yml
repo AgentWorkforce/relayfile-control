@@ -1,7 +1,6 @@
-# Fast path: check and publish the relayfile-control image on Blacksmith
-# runners, outside the shared GitHub-hosted queue. Anyone with write access
-# (people or agents) may start it; nothing runs until Khaliq approves the
-# fast-path environment.
+# Fast path: check and publish the relayfile-control image on GitHub-hosted
+# runners. Anyone with write access (people or agents) may start it; nothing
+# runs until Khaliq approves the fast-path environment.
 #
 # It runs the same checks as ci (typecheck, build, tests against Postgres 17)
 # and pushes a linux/amd64+linux/arm64 build to
@@ -36,7 +35,7 @@ env:
 jobs:
   test:
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
     services:
@@ -71,7 +70,7 @@ jobs:
 
   image:
     needs: test
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
