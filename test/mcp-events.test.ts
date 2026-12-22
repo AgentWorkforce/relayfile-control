@@ -442,13 +442,32 @@ describe("MCP Events publisher: dispositions", () => {
 
   it("a size refusal from the package's own normalizer is terminal, not retried", async (t) => {
     const s = await setup();
-    t.mock.method(MCP_EVENT_REGISTRY.get("github.pull_request")!.declaration, "normalize", async () => { throw new RangeError("detail: 65536 bytes"); });
+    t.mock.method(MCP_EVENT_REGISTRY.get("github.pull_request")!.declaration, "normalize", async () => { throw new RangeError("MCP event detail metadata exceeds its budget: detail: 65536 bytes"); });
     await github(s, pull());
     await s.drain();
     const [row] = await s.rows(true);
     assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], ["done", "mcp_event_too_large", 0]);
     assert.equal(s.logger.named("mcp_event_refused")[0]!.name, "github.pull_request");
     await s.done();
+  });
+
+  it("a reserved field is terminal; an ordinary error of the same type is retried", async (t) => {
+    const { declaration } = MCP_EVENT_REGISTRY.get("github.pull_request")!;
+    const cases: Array<[Error, string, string]> = [
+      [new TypeError("fields: truncated is reserved"), "done", "mcp_event_invalid"],
+      [new TypeError("Cannot read properties of undefined (reading 'id')"), "queued", "handler_error"],
+      [new RangeError("Invalid time value"), "queued", "handler_error"],
+    ];
+    for (const [error, state, code] of cases) {
+      const s = await setup();
+      const mock = t.mock.method(declaration, "detail", () => { throw error; });
+      await github(s, pull());
+      await s.drain();
+      mock.mock.restore();
+      const [row] = await s.rows(true);
+      assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], [state, code, 0], error.message);
+      await s.done();
+    }
   });
 
   it("an event relay-control refuses is logged with its name and identity", async () => {

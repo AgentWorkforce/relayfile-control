@@ -199,6 +199,9 @@ function sourceFrom(row: Parameters<typeof slackSource>[0], payload: unknown): S
   }
 }
 
+/** How `@relayfile/mcp-events` words its own refusals: a size limit (RangeError) or a reserved field (TypeError). */
+const PACKAGE_REFUSAL = /^(?:fields|detail|MCP event detail metadata exceeds its budget): /;
+
 /** An event no retry can make acceptable. Names it, so an operator can find it. */
 export class McpEventRefusedError extends TerminalHandlerError {
   constructor(code: string, readonly event: { name: string; sourceId: string | null }, reason: string) {
@@ -246,9 +249,10 @@ export async function mcpProviderEventsFrom(
         detail,
       });
     } catch (error) {
-      // The package's own refusals: RangeError for a size limit, wherever it finds it, and TypeError for a reserved field.
+      // Any other error, a bug included, is retried and then archived, so it can be replayed once fixed.
+      if (!(error instanceof Error) || !PACKAGE_REFUSAL.test(error.message)) throw error;
       if (error instanceof RangeError) throw new McpEventRefusedError("mcp_event_too_large", { name: entry.name, sourceId }, error.message);
-      if (error instanceof TypeError && sourceId) throw new McpEventRefusedError("mcp_event_invalid", { name: entry.name, sourceId }, error.message);
+      if (error instanceof TypeError) throw new McpEventRefusedError("mcp_event_invalid", { name: entry.name, sourceId }, error.message);
       throw error;
     }
   }
