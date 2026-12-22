@@ -15,9 +15,22 @@ GitHub / Slack / Nango ──▶ ingress (signature) ──▶ queue ──▶ R
 | Event | Published from |
 |---|---|
 | `github.pull_request` | `pull_request`, `pull_request_review`, `pull_request_review_comment`, and `issue_comment` on a pull request |
+| `github.issue` | `issues`, and `issue_comment` on a plain issue |
+| `github.branch` | `push` to a branch (created, updated or deleted); not tags |
 | `slack.message.created` | `message` and `app_mention`; not edits, deletions, the app's own posts, bots without an identity, or bot posts forwarded without Slack's outer envelope |
 
 Provider webhooks drive everything. Nothing polls a provider.
+
+What an event is (its name, fields, summary, size limits and dedupe identity)
+comes from the shared `@relayfile/mcp-events` package, pinned to one exact
+version. relay-control uses the same package. This service adds only the
+transport: it unwraps the webhook, leaves out the Slack app's own posts, and
+sends relay-control's version 2 envelope (its `docs/mcp-oauth.md`). The envelope
+is built again on each attempt from the stored webhook, so a retry after an
+upgrade uses the new catalogue and keeps the same `sourceId`.
+
+A new GitHub event in the package needs no code here, only a new pin. Deploy
+relay-control with that event first.
 
 ## Restrict GitHub intake before storage
 
@@ -85,8 +98,9 @@ operator's approval.
 
 ### 1. relay-control
 
-1. Deploy a build whose provider endpoint accepts `rw_` workspace ids
-   (AgentWorkforce/relay-control#595). An older one answers 400 and those events are dropped.
+1. Deploy a build that accepts version 2 envelopes before this service sends
+   them. Release 0.5.69 does. One that knows only the older shapes answers 400,
+   and those events are dropped.
 2. Set `SELFHOST_MCP_EVENTS=on` and `SELFHOST_MCP_EVENTS_PUMP=on`, with hosted
    OAuth working.
 3. Set `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or `_FILE`) to a new random value
@@ -146,9 +160,11 @@ On the App's settings page:
 - **Webhook**: Active. URL `https://<ingress host>/api/v1/webhooks/github`.
   Secret: the value of `GITHUB_WEBHOOK_SECRET`.
 - **Repository permissions**: Pull requests, read; Issues, read (GitHub sends
-  pull request conversation comments as issue comments).
+  pull request conversation comments as issue comments); Contents, read (for
+  branches).
 - **Subscribe to events**: Pull request, Pull request review, Pull request
-  review comment, Issue comment.
+  review comment, Issue comment, Issues, Push. Leave out Issues or Push if no
+  chat needs `github.issue` or `github.branch`.
 - Install the App on the repositories. Owners of existing installations must
   accept added permissions.
 
@@ -179,7 +195,7 @@ On the app's settings page (`api.slack.com/apps`):
 - **Integrations > Slack > Webhooks**: copy this URL into Slack's Request URL.
 
 Nango sends every integration's webhooks to the environment's URL. Only Slack
-messages and GitHub pull request activity are published.
+messages and the GitHub events above are published.
 
 ### 6. Bindings
 
@@ -228,18 +244,21 @@ being slow or down cannot delay or fail a Relayfile write or refuse a webhook.
 | relay-control's answer | What happens |
 |---|---|
 | 2xx | done |
-| 400, 413, 422, 404 `workspace_not_found`, or an event over 1 MiB | dropped (`ack_terminal`): a retry cannot succeed |
+| 400, 413, 422, 404 `workspace_not_found`, or an event over a size limit (checked before sending) | dropped (`ack_terminal`): a retry cannot succeed. `mcp_event_refused` logs the event's name, `sourceId` and reason |
 | 401, 403, 404 (endpoint off) | `mcp_events_misconfigured`: retried |
-| 409 `unknown_event`: its event catalogue is older than this service's | `mcp_events_unknown_event`: retried. Deploy relay-control first when a release adds an event |
+| 409 `unknown_event`: its event catalogue is older than this service's | `mcp_events_unknown_event`: retried for 24 hours from receipt, whatever `MAX_ATTEMPTS` is. Logged once per event name. Upgrade relay-control within that time |
 | 429, 5xx, timeout, network, anything else | retried |
 
 Retries use the queue's schedule: 60 s doubling to 15 minutes, never sooner
-than `Retry-After`, `MAX_ATTEMPTS` per cycle, then `DLQ_MAX_PRESERVATION_CYCLES`
-more cycles, then the archive. After fixing the cause, replay archived events
-with `POST /api/v1/admin/dlq/replay {"ids": [...]}`; `GET /api/v1/admin/dlq`
-lists them. relay-control delivers an event once for 7 days. The archive keeps
-events longer (14 days by default), so replaying one older than 7 days can wake
-a chat a second time.
+than `Retry-After`, `MAX_ATTEMPTS` per cycle, then
+`DLQ_MAX_PRESERVATION_CYCLES` more cycles, then the archive. The 24-hour rule
+covers only `unknown_event`: if relay-control is also unreachable or answers
+5xx during its upgrade, an event that has used up `MAX_ATTEMPTS` goes through
+those cycles instead. After fixing the cause, replay archived events with `POST
+/api/v1/admin/dlq/replay {"ids": [...]}`; `GET /api/v1/admin/dlq` lists them.
+relay-control delivers an event once for 7 days. The archive keeps events
+longer (14 days by default), so replaying one older than 7 days can wake a chat
+a second time.
 
 A workspace with `LANE_MAX_QUEUED` waiting events sheds further ones. Shed
 events, and ones the database refused, are logged as `mcp_event_not_queued`
@@ -247,6 +266,7 @@ and are not retried.
 
 Metrics (prefix `relayfile_control_`): `mcp_events_queued`,
 `mcp_events_enqueue_total{provider,outcome}`, `mcp_events_published_total{name}`,
+`mcp_events_unknown_event_total{name}` (once per name, not per attempt),
 `mcp_events_request_seconds{name}`, and `consume_total{queue="mcp-events"}`.
 
 To turn it off, unset the token and restart. Events already waiting stay

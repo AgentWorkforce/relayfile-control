@@ -1,14 +1,16 @@
-import type { EnvelopeHandler } from "../consumer/envelope-handler.ts";
+import type { EnvelopeHandler, HandlerContext } from "../consumer/envelope-handler.ts";
 import { readPayload } from "../queue/store.ts";
 import { parseRetryAfterMs, readBodyHint } from "../relayfile/backpressure.ts";
 import { TerminalHandlerError } from "../relayfile/client.ts";
-import { isUnverifiedForward, type McpProviderEvent, mcpProviderEventFrom } from "./events.ts";
+import { isUnverifiedForward, McpEventRefusedError, type McpProviderEvent, mcpProviderEventsFrom } from "./events.ts";
 
 /** relay-control's internal ingest route (its docs/mcp-oauth.md, "GitHub and Slack events"). */
 export const PROVIDER_EVENTS_PATH = "/internal/v1/mcp/events/provider";
 /** relay-control refuses larger bodies; checked here so an oversized one is not sent on every attempt. */
 export const MAX_EVENT_BYTES = 1024 * 1024;
 const ATTEMPT_TIMEOUT_MS = 10_000;
+/** How long an event relay-control does not know yet is kept trying, from its receipt: long enough to upgrade relay-control. */
+export const UNKNOWN_EVENT_RETRY_MS = 24 * 60 * 60 * 1000;
 
 /** relay-control did not take the event, and a later attempt may succeed: normal queue retry, then the DLQ. */
 export class McpPublishError extends Error {
@@ -17,6 +19,8 @@ export class McpPublishError extends Error {
     readonly status: number | null,
     readonly reason: string | null,
     readonly retryAfterSeconds: number | null,
+    /** Retry for this long after the event was received, however many attempts that takes. */
+    readonly retryWindowMs = 0,
   ) {
     super(code);
     this.name = "McpPublishError";
@@ -31,7 +35,7 @@ export function httpMcpEventsClient(opts: { baseUrl: string; token: string; fetc
   return {
     async publish(event, signal) {
       const body = JSON.stringify(event);
-      if (Buffer.byteLength(body) > MAX_EVENT_BYTES) throw new TerminalHandlerError("mcp_event_too_large", null);
+      if (Buffer.byteLength(body) > MAX_EVENT_BYTES) throw new McpEventRefusedError("mcp_event_too_large", event, `body: ${MAX_EVENT_BYTES} bytes`);
       let response: Response;
       try {
         response = await fetchImpl(url, {
@@ -62,6 +66,7 @@ export function httpMcpEventsClient(opts: { baseUrl: string; token: string; fetc
         status,
         hint.reason,
         retryAfterMs !== null ? Math.ceil(retryAfterMs / 1000) : hint.retryAfterSeconds,
+        unknownEvent ? UNKNOWN_EVENT_RETRY_MS : 0,
       );
     },
   };
@@ -76,22 +81,51 @@ async function queuedCount(response: Response): Promise<number | null> {
   }
 }
 
-/** Handler of the MCP Events consumer: publish the event one `mcp-event` row carries. */
+/** Handler of the MCP Events consumer: publish what one `mcp-event` row carries. */
 export function publishMcpEvent(client: McpEventsClient): EnvelopeHandler {
+  /** Names relay-control has refused as unknown, so each is reported once and not on every retry. */
+  const unknown = new Set<string>();
+
+  const publish = async (event: McpProviderEvent, requestId: string, ctx: HandlerContext) => {
+    const started = Date.now();
+    try {
+      const result = await client.publish(event, ctx.signal);
+      unknown.delete(event.name);
+      ctx.metrics.inc("mcp_events_published_total", { name: event.name });
+      return result;
+    } catch (error) {
+      if (error instanceof McpPublishError && error.code === "mcp_events_unknown_event" && !unknown.has(event.name)) {
+        unknown.add(event.name);
+        ctx.metrics.inc("mcp_events_unknown_event_total", { name: event.name });
+        ctx.logger.event("mcp_events_unknown_event", { area: "mcp-events", requestId, name: event.name, catalogVersion: event.catalogVersion });
+      }
+      throw error;
+    } finally {
+      ctx.metrics.observe("mcp_events_request_seconds", (Date.now() - started) / 1000, { name: event.name });
+    }
+  };
+
   return async (row, ctx) => {
     if (!row.workspace_id) throw new TerminalHandlerError("mcp_event_without_workspace", null);
     const payload = await readPayload(ctx.db, row, ctx.config.PAYLOAD_READ_TIMEOUT_MS);
     // relay-control trusts this service for provider verification, so an unproven event stops here.
     if (isUnverifiedForward(row, payload)) throw new TerminalHandlerError("mcp_event_unverified", null);
-    const event = mcpProviderEventFrom(row, row.workspace_id, payload);
-    if (!event) return { type: "ack", reason: "mcp_event_not_applicable" };
-    const started = Date.now();
+    let event: McpEventRefusedError["event"] | undefined;
     try {
-      const result = await client.publish(event, ctx.signal);
-      ctx.metrics.inc("mcp_events_published_total", { name: event.name });
+      let result = { status: 0, queued: null as number | null };
+      // A retry sends every event again: relay-control wakes a chat once per sourceId.
+      for (const next of await mcpProviderEventsFrom(row, row.workspace_id, payload)) {
+        event = next;
+        result = await publish(next, row.request_id, ctx);
+      }
+      if (!event) return { type: "ack", reason: "mcp_event_not_applicable" };
       return { type: "ack", reason: "mcp_event_published", mcpEvent: event.name, mcpStatus: result.status, mcpDeliveriesQueued: result.queued };
-    } finally {
-      ctx.metrics.observe("mcp_events_request_seconds", (Date.now() - started) / 1000, { name: event.name });
+    } catch (error) {
+      if (error instanceof McpEventRefusedError) event = error.event;
+      if (error instanceof TerminalHandlerError && event) {
+        ctx.logger.event("mcp_event_refused", { area: "mcp-events", requestId: row.request_id, name: event.name, sourceId: event.sourceId, code: error.code, reason: error.relayfileReason });
+      }
+      throw error;
     }
   };
 }

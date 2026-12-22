@@ -216,6 +216,7 @@ export class Consumer {
 
     let retryAfterSeconds: number | null = null;
     let fields: Record<string, unknown>;
+    let retryWindowMs = 0;
     const backpressure = detectRelayfileBackpressure(error);
     if (backpressure) {
       // HARD: max(1, ceil(retryAfterMs/1000)) or default 60; never an ack, never a drop.
@@ -242,7 +243,7 @@ export class Consumer {
     } else if (error instanceof HandlerTimeoutError) {
       fields = { code: "handler_deadline_exceeded", deadlineMs: error.deadlineMs };
     } else if (error instanceof McpPublishError) {
-      retryAfterSeconds = error.retryAfterSeconds;
+      ({ retryAfterSeconds, retryWindowMs } = error);
       fields = { code: error.code, status: error.status, reason: error.reason, retryAfterSeconds };
     } else if (error instanceof RetryableHandlerError) {
       fields = { code: error.code };
@@ -255,7 +256,7 @@ export class Consumer {
       retryAfterSeconds,
       ...(this.deps.random ? { random: this.deps.random } : {}),
     });
-    if (row.attempts >= config.MAX_ATTEMPTS) {
+    if (row.attempts >= config.MAX_ATTEMPTS && Date.now() - new Date(row.received_at).getTime() >= retryWindowMs) {
       const out = { ...fields, retryDelaySeconds, attempts: row.attempts };
       const ok = await markDead(db, row.id, worker, { disposition: "dead", ...out });
       return { disposition: ok ? "dead" : "lease_lost", fields: out };

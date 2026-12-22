@@ -1,31 +1,51 @@
 /**
  * MCP Events publisher (docs/mcp-events-publisher.md): signed webhook →
  * ingress → queue → publisher → an in-process relay-control that applies the
- * real endpoint's bearer check and strict envelope shapes.
+ * real endpoint's bearer check, version 2 schema and limits.
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import { exceededMcpEventDetailLimit, exceededMcpEventFieldLimit, MCP_EVENT_CATALOG_VERSION, MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
+import { z } from "zod";
 import { upsertBinding } from "../src/bindings/store.ts";
 import { type Config, loadConfig, redactedConfig, resolveFileSecrets } from "../src/config.ts";
 import { Consumer } from "../src/consumer/consumer.ts";
 import { Sweeper } from "../src/consumer/sweeper.ts";
-import { isUnverifiedForward, type McpProviderEvent, mcpProviderEventFrom } from "../src/mcp-events/events.ts";
-import { httpMcpEventsClient, MAX_EVENT_BYTES, PROVIDER_EVENTS_PATH, publishMcpEvent } from "../src/mcp-events/publisher.ts";
+import { isUnverifiedForward, type McpProviderEvent, mcpProviderEventsFrom } from "../src/mcp-events/events.ts";
+import { httpMcpEventsClient, MAX_EVENT_BYTES, PROVIDER_EVENTS_PATH, publishMcpEvent, UNKNOWN_EVENT_RETRY_MS } from "../src/mcp-events/publisher.ts";
 import { archiveExhausted, replayArchive } from "../src/queue/dlq.ts";
 import { RelayfileClient } from "../src/relayfile/client.ts";
 import { fakeRelayfile, type FakeResponse, FIXTURE, fixtureConfig, listen, makeVisible, sign, startApp } from "./support/harness.ts";
 
 const TOKEN = `fixture-mcp-${randomBytes(24).toString("hex")}`;
 
-/** relay-control's strict top-level shapes (provider-ingest.ts); an extra or missing key is its 400. */
-function accepts(body: any): boolean {
-  const keys = Object.keys(body).filter((k) => k !== "deliveryId").sort().join();
-  if (!/^rw_[A-Za-z0-9_-]{1,128}$/.test(body.workspaceId)) return false;
-  if (body.deliveryId !== undefined && (typeof body.deliveryId !== "string" || !body.deliveryId)) return false;
-  if (body.name === "github.pull_request") return keys === "eventType,name,payload,workspaceId" && typeof body.payload === "object";
-  if (body.name === "slack.message.created") return keys === "connectionId,name,record,workspaceId" && Boolean(body.connectionId && body.record.channel && body.record.ts);
-  return false;
+/**
+ * relay-control's version 2 schema (src/mcp/chatgpt-events/provider-ingest.ts at 3fa2b627, release 0.5.69). Strict here,
+ * though relay-control ignores unknown keys, so a key it would silently drop fails the test.
+ */
+const envelope = z.strictObject({
+  version: z.literal(2),
+  catalogVersion: z.string().min(1).max(128),
+  name: z.string().min(1).max(128),
+  provider: z.string().min(1).max(64),
+  workspaceId: z.string().regex(/^[\x21-\x7e]{1,140}$/),
+  sourceId: z.string().min(1).max(512),
+  providerAccountId: z.string().min(1).max(256).optional(),
+  occurredAt: z.iso.datetime({ offset: true }).nullable(),
+  fields: z.record(z.string().regex(/^(?!(?:agent|summary|text|truncated)$)[A-Za-z][A-Za-z0-9_]{0,63}$/),
+    z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(z.string())])),
+  summary: z.string().min(1),
+  truncated: z.boolean().optional(),
+  detail: z.record(z.string(), z.unknown()).optional(),
+});
+
+function answer(body: any): FakeResponse {
+  if (!envelope.safeParse(body).success) return { status: 400, body: { error: "invalid_request" } };
+  if (exceededMcpEventFieldLimit(body.fields) || exceededMcpEventDetailLimit(body.detail)) return { status: 413, body: { error: "event_too_large" } };
+  const known = MCP_EVENT_REGISTRY.get(body.name);
+  if (!known) return { status: 409, body: { error: "unknown_event" } };
+  return known.providerId === body.provider ? { status: 202, body: { queued: 1 } } : { status: 400, body: { error: "invalid_request" } };
 }
 
 async function fakeRelayControl(respond?: (n: number) => FakeResponse | undefined) {
@@ -44,9 +64,9 @@ async function fakeRelayControl(respond?: (n: number) => FakeResponse | undefine
     const scripted = respond?.(attempts);
     if (scripted) return reply(scripted);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!accepts(body)) return reply({ status: 400, body: { error: "invalid_request" } });
-    events.push(body);
-    reply({ status: 202, body: { queued: 1 } });
+    const result = answer(body);
+    if (result.status === 202) events.push(body);
+    reply(result);
   });
   return { url: server.url, events, attempts: () => attempts, close: server.close };
 }
@@ -95,11 +115,18 @@ async function nango(s: Setup, body: unknown, headers: Record<string, string> = 
 }
 
 describe("MCP Events publisher: signed webhook to relay-control", () => {
-  it("direct GitHub: publishes the raw payload and still writes to Relayfile", async () => {
+  it("direct GitHub: publishes the normalized event and still writes to Relayfile", async () => {
     const s = await setup();
     assert.equal((await github(s, pull())).status, 202);
     await s.drain();
-    assert.deepEqual(s.control.events, [{ workspaceId: "rw_a", name: "github.pull_request", eventType: "pull_request.opened", payload: pull(), deliveryId: "d-1" }]);
+    const [{ detail, ...event }] = s.control.events as [McpProviderEvent];
+    assert.deepEqual(event, {
+      version: 2, catalogVersion: MCP_EVENT_CATALOG_VERSION, name: "github.pull_request", provider: "github", workspaceId: "rw_a",
+      sourceId: "github:d-1", providerAccountId: "7", occurredAt: "2026-12-22T00:00:00.000Z",
+      fields: { repo: "acme/app", pullNumber: 5, event: "pull_request", action: "opened", actor: "octo", title: "Fix", url: null },
+      summary: 'octo opened pull request acme/app#5 "Fix"',
+    });
+    assert.equal((detail.pullRequest as any).number, 5);
     assert.equal(s.files.requests.length, 1);
     assert.deepEqual((await s.rows(true)).map((r) => [r.state, r.lane, r.last_outcome.reason]), [["done", "mcp:rw_a", "mcp_event_published"]]);
     assert.equal(s.app.metrics.counter("mcp_events_published_total", { name: "github.pull_request" }), 1);
@@ -111,12 +138,10 @@ describe("MCP Events publisher: signed webhook to relay-control", () => {
     await slack(s, slackBody({ thread_ts: "1766361500.000100" }));
     await slack(s, slackBody({ type: "app_mention" }, { event_id: "Ev2" }));
     await s.drain();
-    const [message, mention] = s.control.events as Extract<McpProviderEvent, { name: "slack.message.created" }>[];
-    const { _webhook, ...record } = message!.record as any;
-    assert.deepEqual(record, { channel: "C1", ts: "1766361600.000100", text: "hello", channel_type: "channel", user: "U1", thread_ts: "1766361500.000100" });
-    assert.equal(_webhook.eventType, "message.created");
-    assert.deepEqual([message!.connectionId, message!.deliveryId], ["sl-a", "Ev1"]);
-    assert.deepEqual([(mention!.record as any)._webhook.eventType, mention!.record.ts], ["app_mention", record.ts]);
+    const [message, mention] = s.control.events as [McpProviderEvent, McpProviderEvent];
+    assert.deepEqual(message.fields, { mention: false, connectionId: "sl-a", channel: "C1", channelName: null, messageId: "1766361600.000100", threadId: "1766361500.000100", from: "U1" });
+    assert.deepEqual([message.summary, message.providerAccountId, message.occurredAt, message.detail.text], ["hello", "T1", "2025-12-22T00:00:00.000Z", "hello"]);
+    assert.deepEqual([mention.fields.mention, mention.sourceId], [true, message.sourceId], "one post, one identity");
     await s.done();
   });
 
@@ -129,9 +154,53 @@ describe("MCP Events publisher: signed webhook to relay-control", () => {
     await nango(s, { type: "forward", from: "slack", connectionId: "sl-a", payload: slackBody() });
     await s.drain();
     const gh = s.control.events.filter((e) => e.name === "github.pull_request");
-    assert.deepEqual(gh.map((e) => [e.eventType, e.deliveryId]).sort(), [["pull_request.closed", undefined], ["pull_request.opened", "n-1"], ["pull_request.opened", "n-2"]]);
-    assert.ok(gh.every((e) => (e.payload as any).repository.full_name === "acme/app"), "always the GitHub body, never Nango's wrapper");
+    assert.deepEqual(gh.map((e) => e.fields.action).sort(), ["closed", "opened", "opened"]);
+    const ids = gh.map((e) => e.sourceId).sort();
+    assert.deepEqual(ids.filter((id) => id.includes("n-")), ["github:n-1", "github:n-2"]);
+    assert.ok(ids.some((id) => /^github:[0-9a-f]{40}$/.test(id)), "no GitHub delivery id: the content is the identity, never Nango's id");
+    assert.ok(gh.every((e) => e.fields.repo === "acme/app" && e.providerAccountId === "7"));
     assert.equal(s.control.events.filter((e) => e.name === "slack.message.created").length, 1);
+    await s.done();
+  });
+
+  it("both ingress routes give one event the same identity", async () => {
+    const s = await setup();
+    await github(s, pull());
+    await nango(s, { type: "forward", from: "github-app-oauth", connectionId: "gh-a", payload: pull() }, { "x-github-event": "pull_request", "x-github-delivery": "d-1" });
+    await slack(s, slackBody());
+    await nango(s, { type: "forward", from: "slack", connectionId: "sl-a", payload: slackBody() });
+    await s.drain();
+    const ids = (name: string) => s.control.events.filter((e) => e.name === name).map((e) => e.sourceId);
+    for (const name of ["github.pull_request", "slack.message.created"]) {
+      assert.equal(ids(name).length, 2, name);
+      assert.equal(new Set(ids(name)).size, 1, name);
+    }
+    await s.done();
+  });
+
+  it("GitHub issues and branches are published from the shared catalogue; a tag push is not", async () => {
+    const s = await setup();
+    const base = { installation: { id: 7 }, repository: { full_name: "acme/app" }, sender: { login: "octo" } };
+    const issue = { number: 9, title: "Bug", labels: [{ name: "p1" }], html_url: "https://github.com/acme/app/issues/9" };
+    const zero = "0".repeat(40);
+    await github(s, { ...base, action: "opened", issue }, "issues", "d-issue");
+    await github(s, { ...base, action: "created", issue, comment: { id: 1, body: "same here" } }, "issue_comment", "d-comment");
+    await github(s, { ...base, ref: "refs/heads/feat/x", before: zero, after: "a".repeat(40), created: true, deleted: false }, "push", "d-branch");
+    await github(s, { ...base, ref: "refs/tags/v1", before: zero, after: "a".repeat(40), created: true, deleted: false }, "push", "d-tag");
+    await s.drain();
+    assert.deepEqual(s.control.events.map((e) => [e.name, e.sourceId, e.fields.action]).sort(), [
+      ["github.branch", "github:d-branch", "created"], ["github.issue", "github:d-comment", "created"], ["github.issue", "github:d-issue", "opened"]]);
+    assert.deepEqual((await s.rows(true)).map((r) => r.last_outcome.reason).sort(), ["mcp_event_not_applicable", ...Array(3).fill("mcp_event_published")]);
+    await s.done();
+  });
+
+  it("a long field no filter reads is left out and marked; the full value stays in the detail", async () => {
+    const s = await setup();
+    const url = `https://github.com/acme/app/pull/5?${"x".repeat(1100)}`;
+    await github(s, pull({ pull_request: { number: 5, title: "Fix", html_url: url } }));
+    await s.drain();
+    const [event] = s.control.events as [McpProviderEvent];
+    assert.deepEqual([event.truncated, "url" in event.fields, (event.detail.pullRequest as any).url], [true, false, url]);
     await s.done();
   });
 
@@ -167,7 +236,7 @@ describe("MCP Events publisher: signed webhook to relay-control", () => {
     await nango(s, { ...forward, payload: inner({ text: "from a person", ts: "1766361601.000100" }) });
     await nango(s, { ...forward, payload: slackBody({ bot_id: "B2", app_id: "A2", text: "another bot", ts: "1766361602.000100" }) });
     await s.drain();
-    assert.deepEqual(s.control.events.map((e) => (e as Extract<McpProviderEvent, { name: "slack.message.created" }>).record.text).sort(), ["another bot", "from a person"]);
+    assert.deepEqual(s.control.events.map((e) => e.detail.text).sort(), ["another bot", "from a person"]);
     await s.done();
   });
 
@@ -288,6 +357,7 @@ describe("MCP Events publisher: dispositions", () => {
   const cases: [string, FakeResponse, string, string][] = [
     ["400 is terminal", { status: 400, body: { error: "invalid_request" } }, "done", "mcp_events_rejected_400"],
     ["unknown workspace is terminal", { status: 404, body: { error: "workspace_not_found" } }, "done", "mcp_events_rejected_404"],
+    ["413 is terminal", { status: 413, body: { error: "event_too_large" } }, "done", "mcp_events_rejected_413"],
     ["an event relay-control does not know yet retries", { status: 409, body: { error: "unknown_event" } }, "queued", "mcp_events_unknown_event"],
     ["endpoint off retries", { status: 404, body: { error: "not_found" } }, "queued", "mcp_events_misconfigured"],
     ["a redirect is not followed and retries", { status: 302, headers: { location: "http://127.0.0.1:1/" } }, "queued", "mcp_events_unavailable"],
@@ -315,40 +385,148 @@ describe("MCP Events publisher: dispositions", () => {
     await s.done();
   });
 
-  it("an event over relay-control's body limit is terminal without being sent", async () => {
-    const s = await setup();
-    await github(s, pull({ filler: "x".repeat(MAX_EVENT_BYTES) }));
+  it("an unknown event keeps retrying past MAX_ATTEMPTS for 24 hours, and is reported once", async () => {
+    let known = false;
+    const s = await setup({ control: () => (known ? undefined : { status: 409, body: { error: "unknown_event" } }), cfg: { MAX_ATTEMPTS: "2" } });
+    await github(s, pull());
+    await github(s, pull({ action: "closed" }), "pull_request", "d-2");
+    await s.consumer.drain();
+    for (let i = 0; i < 4; i += 1) { await makeVisible(s.db); await s.publisher.drain(); }
+    assert.deepEqual((await s.rows(true)).map((r) => [r.state, r.attempts]), [["queued", 4], ["queued", 4]]);
+    assert.equal(s.logger.named("mcp_events_unknown_event").length, 1);
+    assert.equal(s.app.metrics.counter("mcp_events_unknown_event_total", { name: "github.pull_request" }), 1);
+    // The second event is now older than the window; the first is published once relay-control is upgraded.
+    const [first, second] = await s.rows(true);
+    await s.db.query("UPDATE webhook_envelopes SET received_at = now() - make_interval(secs => $2) WHERE id = $1", [second!.id, UNKNOWN_EVENT_RETRY_MS / 1000]);
+    await makeVisible(s.db);
+    await s.publisher.runOnce();
+    await s.publisher.runOnce();
+    assert.deepEqual((await s.rows(true)).map((r) => r.state), ["queued", "dead"]);
+    known = true;
+    await makeVisible(s.db);
     await s.publisher.drain();
+    assert.equal((await s.rows(true)).find((r) => r.id === first!.id)!.state, "done");
+    await s.done();
+  });
+
+  it("other failures still stop at MAX_ATTEMPTS", async () => {
+    const s = await setup({ control: () => ({ status: 409, body: { error: "conflict" } }), cfg: { MAX_ATTEMPTS: "1" } });
+    await github(s, pull());
+    await s.drain();
+    const [row] = await s.rows(true);
+    assert.deepEqual([row!.state, row!.last_outcome.code], ["dead", "mcp_events_unavailable"]);
+    await s.done();
+  });
+
+  it("an event over a limit is terminal without being sent, and the log names it", async () => {
+    const s = await setup();
+    const labels = Array.from({ length: 129 }, (_, i) => ({ name: `label-${i}` }));
+    await github(s, { action: "opened", installation: { id: 7 }, repository: { full_name: "acme/app" }, issue: { number: 9, title: "Bug", labels } }, "issues", "d-big");
     await s.drain();
     const [row] = await s.rows(true);
     assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], ["done", "mcp_event_too_large", 0]);
+    const [log] = s.logger.named("mcp_event_refused");
+    assert.deepEqual([log!.name, log!.sourceId, log!.reason], ["github.issue", "github:d-big", "fields: 128 items per list"]);
     await s.done();
+  });
+
+  it("a long description is shortened to fit the limit and sent", async () => {
+    const s = await setup();
+    await github(s, pull({ pull_request: { number: 5, title: "Fix", body: "😀\n".repeat(50_000) } }));
+    await s.drain();
+    const [event] = s.control.events as [McpProviderEvent];
+    assert.equal(event.name, "github.pull_request");
+    const bytes = Buffer.byteLength(JSON.stringify(event.detail));
+    assert.ok(bytes > 60_000 && bytes <= 65_536, `${bytes} bytes`);
+    await s.done();
+  });
+
+  it("an event whose detail is over the limit is terminal without being sent", async () => {
+    const s = await setup();
+    await github(s, pull({ pull_request: { number: 5, title: "x".repeat(70_000) } }));
+    await s.drain();
+    const [row] = await s.rows(true);
+    assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], ["done", "mcp_event_too_large", 0]);
+    assert.match(String(s.logger.named("mcp_event_refused")[0]!.reason), /detail: 65536 bytes/);
+    await s.done();
+  });
+
+  it("a size refusal from the package's own normalizer is terminal, not retried", async (t) => {
+    const s = await setup();
+    t.mock.method(MCP_EVENT_REGISTRY.get("github.pull_request")!.declaration, "normalize", async () => { throw new RangeError("MCP event detail metadata exceeds its budget: detail: 65536 bytes"); });
+    await github(s, pull());
+    await s.drain();
+    const [row] = await s.rows(true);
+    assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], ["done", "mcp_event_too_large", 0]);
+    assert.equal(s.logger.named("mcp_event_refused")[0]!.name, "github.pull_request");
+    await s.done();
+  });
+
+  it("a reserved field is terminal; an ordinary error of the same type is retried", async (t) => {
+    const { declaration } = MCP_EVENT_REGISTRY.get("github.pull_request")!;
+    const cases: Array<[Error, string, string]> = [
+      [new TypeError("fields: truncated is reserved"), "done", "mcp_event_invalid"],
+      [new TypeError("Cannot read properties of undefined (reading 'id')"), "queued", "handler_error"],
+      [new RangeError("Invalid time value"), "queued", "handler_error"],
+    ];
+    for (const [error, state, code] of cases) {
+      const s = await setup();
+      const mock = t.mock.method(declaration, "detail", () => { throw error; });
+      await github(s, pull());
+      await s.drain();
+      mock.mock.restore();
+      const [row] = await s.rows(true);
+      assert.deepEqual([row!.state, row!.last_outcome.code, s.control.attempts()], [state, code, 0], error.message);
+      await s.done();
+    }
+  });
+
+  it("an event relay-control refuses is logged with its name and identity", async () => {
+    const s = await setup({ control: () => ({ status: 413, body: { error: "event_too_large" } }) });
+    await github(s, pull());
+    await s.drain();
+    const [log] = s.logger.named("mcp_event_refused");
+    assert.deepEqual([log!.name, log!.sourceId, log!.code, log!.reason], ["github.pull_request", "github:d-1", "mcp_events_rejected_413", "event_too_large"]);
+    await s.done();
+  });
+
+  it("the client never sends a body over relay-control's limit", async () => {
+    const event = { name: "github.issue", sourceId: "s", detail: { text: "x".repeat(MAX_EVENT_BYTES) } } as unknown as McpProviderEvent;
+    const client = httpMcpEventsClient({ baseUrl: "http://127.0.0.1:1", token: TOKEN, fetch: () => assert.fail("sent") });
+    await assert.rejects(client.publish(event, new AbortController().signal), { code: "mcp_event_too_large" });
   });
 });
 
-describe("mcpProviderEventFrom", () => {
-  const row = (over: Record<string, unknown> = {}) => ({ ingress: "slack", provider: "slack", headers: {}, connection_id: "sl-a", received_at: new Date(0), ...over }) as any;
+describe("mcpProviderEventsFrom", () => {
+  const row = (over: Record<string, unknown> = {}) => ({ ingress: "slack", provider: "slack", headers: {}, connection_id: "sl-a", native_ids: {}, received_at: new Date(0), ...over }) as any;
   const gh = (event: string) => row({ ingress: "github", provider: "github", headers: { "x-github-event": event, "x-github-delivery": "d" } });
+  const names = async (...args: Parameters<typeof mcpProviderEventsFrom>) => (await mcpProviderEventsFrom(...args)).map((e) => e.name);
 
-  it("an issue comment is pull request activity only on a pull request", () => {
+  it("an issue comment is one event: pull request activity only on a pull request", async () => {
     const comment = (issue: Record<string, unknown>) => ({ action: "created", issue, comment: { id: 1 }, repository: { full_name: "acme/app" } });
-    assert.equal(mcpProviderEventFrom(gh("issue_comment"), "rw_a", comment({ number: 1 })), null);
-    assert.equal((mcpProviderEventFrom(gh("issue_comment"), "rw_a", comment({ number: 1, pull_request: {} })) as any).eventType, "issue_comment.created");
+    assert.deepEqual(await names(gh("issue_comment"), "rw_a", comment({ number: 1 })), ["github.issue"]);
+    assert.deepEqual(await names(gh("issue_comment"), "rw_a", comment({ number: 1, pull_request: {} })), ["github.pull_request"]);
   });
 
-  it("Slack edits, deletions, own posts and unidentified bots are not published; other bots are", () => {
-    const from = (event: Record<string, unknown>, over: Record<string, unknown> = {}) => mcpProviderEventFrom(row(), "rw_a", slackBody(event, over));
-    assert.equal(from({ subtype: "message_changed" }), null);
-    assert.equal(from({ subtype: "message_deleted" }), null);
-    assert.equal(from({ type: "reaction_added" }), null);
-    assert.equal(from({ bot_id: "B1", app_id: "A1" }), null, "own app id");
-    assert.equal(from({ user: "UBOT", bot_id: "B1" }, { authorizations: [{ is_bot: true, user_id: "UBOT" }] }), null, "own bot user");
-    assert.equal(from({ is_bot: true }), null, "unidentified bot");
-    assert.equal((from({ subtype: "bot_message", bot_id: "B2", app_id: "A2" }) as any).record.bot_id, "B2");
+  it("Slack edits, deletions, own posts and unidentified bots are not published; other bots are", async () => {
+    const from = async (event: Record<string, unknown>, over: Record<string, unknown> = {}) => (await mcpProviderEventsFrom(row(), "rw_a", slackBody(event, over)))[0] ?? null;
+    assert.equal(await from({ subtype: "message_changed" }), null);
+    assert.equal(await from({ subtype: "message_deleted" }), null);
+    assert.equal(await from({ type: "reaction_added" }), null);
+    assert.equal(await from({ bot_id: "B1", app_id: "A1" }), null, "own app id");
+    assert.equal(await from({ user: "UBOT", bot_id: "B1" }, { authorizations: [{ is_bot: true, user_id: "UBOT" }] }), null, "own bot user");
+    assert.equal(await from({ is_bot: true }), null, "unidentified bot");
+    assert.equal((await from({ subtype: "bot_message", bot_id: "B2", app_id: "A2" }))!.detail.botId, "B2");
   });
 
-  it("other providers carry no event", () => {
-    assert.equal(mcpProviderEventFrom(row({ provider: "linear" }), "rw_a", { type: "Issue" }), null);
+  it("the account id is the provider's own, and is left out when unknown", async () => {
+    const bare = slackBody().event;
+    assert.equal((await mcpProviderEventsFrom(row({ native_ids: { team_id: "T9" } }), "rw_a", bare))[0]!.providerAccountId, "T9");
+    assert.equal("providerAccountId" in (await mcpProviderEventsFrom(row(), "rw_a", bare))[0]!, false);
+  });
+
+  it("other providers carry no event", async () => {
+    assert.deepEqual(await names(row({ provider: "linear" }), "rw_a", { type: "Issue" }), []);
   });
 });
 
