@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { parse } from "yaml";
 import { upsertBinding } from "../src/bindings/store.ts";
 import { fixtureConfig, sign, startApp } from "./support/harness.ts";
 
 const route = "/api/v1/webhooks/github";
 const reason = "github_repository_filtered";
 const dropped = { accepted: true, dropped: true, reason };
+
+test("OpenAPI distinguishes filtered deliveries from queued and ignored responses", async () => {
+  const { components } = parse(await readFile(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  const { oneOf } = components.responses.Ingress202.content["application/json"].schema;
+  assert.ok(oneOf.some((variant: { $ref: string }) => variant.$ref === "#/components/schemas/Dropped"));
+  const { Dropped, Ignored } = components.schemas;
+  assert.deepEqual(Dropped.properties.reason.enum, ["missing_nango_provider_identifier", reason]);
+  // With optional discriminators, a durable acknowledgment would match all three variants.
+  assert.ok(Dropped.required.includes("dropped"));
+  assert.ok(Ignored.required.includes("ignored"));
+});
 
 test("only omission disables the GitHub repository filter", () => {
   assert.equal(fixtureConfig().GITHUB_WEBHOOK_REPOSITORY_IDS, undefined);
