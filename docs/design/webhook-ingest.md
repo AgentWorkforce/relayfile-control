@@ -321,7 +321,9 @@ write can still lane correctly.
 ### 6.1 Client and signing **HARD**
 
 `src/relayfile/client.ts` targets one Relayfile base URL per binding
-(`relayfile_base_url`, default `RELAYFILE_BASE_URL`). Every request:
+(`relayfile_base_url`, default `RELAYFILE_BASE_URL`). With neither set, the
+envelope is acknowledged with reason `relayfile_not_configured` and nothing is
+written. Every request:
 
 - `X-Relay-Timestamp` = RFC3339 UTC now, `X-Relay-Signature` = lowercase hex
   HMAC-SHA256(`RELAYFILE_INTERNAL_HMAC_SECRET`, `${timestamp}\n${rawBody}`),

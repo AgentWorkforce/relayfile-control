@@ -36,6 +36,28 @@ async function only<T>(db: Db, sql: string): Promise<T> {
 }
 
 describe("consumer → fake Relayfile (§4.4, §6)", () => {
+  it("no Relayfile server: acknowledged once with no write, retry or dead letter; a binding's own server is still used", async () => {
+    const s = await setup(undefined, { RELAYFILE_BASE_URL: "" });
+    try {
+      await insertEnvelope(s.db, ghRow());
+      await upsertBinding(s.db, { workspaceId: "rw_n", provider: "notion", connectionId: "n1" });
+      await insertEnvelope(s.db, envelope("rw_n", { kind: "nango-forward", ingress: "nango", provider: "notion", connectionId: "n1" }));
+      assert.equal(await s.consumer.drain(), 2);
+      const { rows } = await s.db.query<{ state: string; attempts: number }>("SELECT state, attempts FROM webhook_envelopes");
+      assert.deepEqual(rows.map((r) => r.state), ["done", "done"]);
+      assert.deepEqual(s.logger.named("consume_outcome").map((e) => [e.disposition, e.reason]), Array(2).fill(["ack", "relayfile_not_configured"]));
+      assert.equal((await only<{ status: string }>(s.db, "SELECT status FROM webhook_delivery_claims")).status, "completed");
+      assert.equal(s.fake.requests.length, 0);
+
+      await upsertBinding(s.db, { workspaceId: "rw_a", provider: "github", connectionId: "gh-a", nativeIds: { installation_id: "1" }, relayfileBaseUrl: s.fake.url });
+      await insertEnvelope(s.db, ghRow());
+      await s.consumer.drain();
+      assert.equal(s.fake.requests.length, 1);
+    } finally {
+      await s.close();
+    }
+  });
+
   it("ack: signed envelope with the §14.3 payload shape, stable ids, relaned to the workspace", async () => {
     const s = await setup();
     const ins = await insertEnvelope(s.db, ghRow({ parsed: { action: "opened", installation: { id: 1 } }, raw: Buffer.from('{"action":"opened","installation":{"id":1}}') }));
