@@ -57,11 +57,18 @@ function providerBody(row: SourceRow, payload: unknown): Record<string, unknown>
  * Nango signs every forward, including ones whose provider signature it did not
  * check, and flags those (header, and `unverified` in its wrapper). Its
  * signature then proves only that Nango sent it: anyone who knows the
- * integration's webhook URL could have written the event.
+ * integration's webhook URL could have written the event. As in Cloud, any
+ * value except an empty one, "false" and "0" counts as flagged, so an
+ * unexpected spelling fails closed.
  */
 export function isUnverifiedForward(row: SourceRow, payload: unknown): boolean {
   if (row.ingress !== "nango" && row.ingress !== "hookdeck") return false;
-  return row.headers["x-nango-webhook-unverified"]?.toLowerCase() === "true" || object(payload)?.unverified === true;
+  return isFlagged(row.headers["x-nango-webhook-unverified"]) || isFlagged(object(payload)?.unverified);
+}
+
+function isFlagged(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  return typeof value === "object" || !["", "false", "0"].includes(String(value).trim().toLowerCase());
 }
 
 function headerOf(headers: Record<string, unknown> | null, name: string): string | null {
@@ -108,9 +115,14 @@ function githubEvent(row: SourceRow, workspaceId: string, payload: unknown): Mcp
   };
 }
 
-/** True when the connected Slack app posted this message itself: publishing it would let a chat wake on its own reply. */
+/**
+ * True when the connected Slack app posted this message itself: publishing it
+ * would let a chat wake on its own reply. A bot post forwarded without the
+ * envelope fields that name the receiving app might be its own, so it counts.
+ */
 function isOwnSlackPost(envelope: Record<string, unknown>, event: Record<string, unknown>): boolean {
   const appId = text(envelope.api_app_id);
+  if (text(event.bot_id) && !appId && !Array.isArray(envelope.authorizations)) return true;
   if (appId && appId === (text(event.app_id) ?? text(object(event.bot_profile)?.app_id))) return true;
   const user = text(event.user);
   return Boolean(user) && Array.isArray(envelope.authorizations)

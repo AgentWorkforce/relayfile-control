@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { upsertBinding } from "../src/bindings/store.ts";
-import { type Config, redactedConfig, resolveFileSecrets } from "../src/config.ts";
+import { type Config, loadConfig, redactedConfig, resolveFileSecrets } from "../src/config.ts";
 import { Consumer } from "../src/consumer/consumer.ts";
 import { Sweeper } from "../src/consumer/sweeper.ts";
-import { type McpProviderEvent, mcpProviderEventFrom } from "../src/mcp-events/events.ts";
+import { isUnverifiedForward, type McpProviderEvent, mcpProviderEventFrom } from "../src/mcp-events/events.ts";
 import { httpMcpEventsClient, MAX_EVENT_BYTES, PROVIDER_EVENTS_PATH, publishMcpEvent } from "../src/mcp-events/publisher.ts";
 import { archiveExhausted, replayArchive } from "../src/queue/dlq.ts";
 import { RelayfileClient } from "../src/relayfile/client.ts";
@@ -145,6 +145,36 @@ describe("MCP Events publisher: signed webhook to relay-control", () => {
     assert.equal(s.files.requests.length, 2);
     assert.deepEqual((await s.rows(true)).map((r) => [r.state, r.last_outcome.code]), [["done", "mcp_event_unverified"], ["done", "mcp_event_unverified"]]);
     await s.done();
+  });
+
+  it("reads the unverified flag as Cloud does: anything but empty, false and 0 is flagged", () => {
+    const row = (value?: string) => {
+      const headers: Record<string, string> = value === undefined ? {} : { "x-nango-webhook-unverified": value };
+      return { ingress: "nango" as const, provider: "github", headers };
+    };
+    for (const value of ["true", "TRUE", "1", "yes", "unverified", "true, true", "false, true"]) assert.equal(isUnverifiedForward(row(value), {}), true, value);
+    for (const value of [undefined, "", " ", "false", "False", "0"]) assert.equal(isUnverifiedForward(row(value), {}), false, String(value));
+    for (const value of [true, 1, "true", "yes", {}, []]) assert.equal(isUnverifiedForward(row(), { unverified: value }), true, JSON.stringify(value));
+    for (const value of [undefined, null, false, 0, "", "false", "0"]) assert.equal(isUnverifiedForward(row("false"), { unverified: value }), false, String(value));
+    assert.equal(isUnverifiedForward({ ...row("true"), ingress: "github" }, { unverified: true }), false, "a direct webhook's own signature was checked");
+  });
+
+  it("a Slack bot post without the envelope fields that name the receiving app is not published", async () => {
+    const s = await setup();
+    const forward = { type: "forward", from: "slack", connectionId: "sl-a" };
+    const inner = (over: Record<string, unknown>) => slackBody(over).event;
+    await nango(s, { ...forward, payload: inner({ bot_id: "B1", app_id: "A1" }) });
+    await nango(s, { ...forward, payload: inner({ text: "from a person", ts: "1766361601.000100" }) });
+    await nango(s, { ...forward, payload: slackBody({ bot_id: "B2", app_id: "A2", text: "another bot", ts: "1766361602.000100" }) });
+    await s.drain();
+    assert.deepEqual(s.control.events.map((e) => (e as Extract<McpProviderEvent, { name: "slack.message.created" }>).record.text).sort(), ["another bot", "from a person"]);
+    await s.done();
+  });
+
+  it("the publisher needs relay-control's bare origin", () => {
+    const cfg = (url: string) => ({ RELAYCONTROL_BASE_URL: url, SELFHOST_MCP_PROVIDER_EVENTS_TOKEN: TOKEN });
+    assert.throws(() => loadConfig(cfg("https://control.example/base")), /invalid configuration: RELAYCONTROL_BASE_URL/);
+    assert.equal(loadConfig(cfg("https://control.example/")).SELFHOST_MCP_PROVIDER_EVENTS_TOKEN, TOKEN);
   });
 
   it("an installation in two workspaces publishes once per workspace", async () => {

@@ -230,13 +230,17 @@ export const ConfigSchema = z.object({
     const twin = distinct.slice(0, index).find((other) => c[other] === value);
     if (twin) ctx.addIssue({ code: "custom", path: [key], message: `must differ from ${twin}` });
   });
-  // Flows join route paths onto RELAYCONTROL_BASE_URL, so they need a bare
-  // origin. Without Flows only the entitlement client uses it, and a path
-  // there was always tolerated.
+  // Flows and the MCP events publisher join route paths onto
+  // RELAYCONTROL_BASE_URL, so they need a bare origin. Without them only the
+  // entitlement client uses it, and a path there was always tolerated.
   if (c.RELAYCONTROL_BASE_URL !== undefined) {
     if (c.FLOWS_ENABLED) {
       if (!parseOrigin(c.RELAYCONTROL_BASE_URL)) {
         ctx.addIssue({ code: "custom", path: ["RELAYCONTROL_BASE_URL"], message: "must be an absolute http(s) origin when FLOWS_ENABLED" });
+      }
+    } else if (c.SELFHOST_MCP_PROVIDER_EVENTS_TOKEN !== undefined) {
+      if (!parseOrigin(c.RELAYCONTROL_BASE_URL)) {
+        ctx.addIssue({ code: "custom", path: ["RELAYCONTROL_BASE_URL"], message: "must be an absolute http(s) origin when SELFHOST_MCP_PROVIDER_EVENTS_TOKEN is set" });
       }
     } else if (!isHttpUrl(c.RELAYCONTROL_BASE_URL)) {
       ctx.addIssue({ code: "custom", path: ["RELAYCONTROL_BASE_URL"], message: "must be an absolute http(s) URL" });

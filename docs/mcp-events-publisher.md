@@ -15,7 +15,7 @@ GitHub / Slack / Nango ──▶ ingress (signature) ──▶ queue ──▶ R
 | Event | Published from |
 |---|---|
 | `github.pull_request` | `pull_request`, `pull_request_review`, `pull_request_review_comment`, and `issue_comment` on a pull request |
-| `slack.message.created` | `message` and `app_mention`; not edits, deletions, the app's own posts or bots without an identity |
+| `slack.message.created` | `message` and `app_mention`; not edits, deletions, the app's own posts, bots without an identity, or bot posts forwarded without Slack's outer envelope |
 
 Provider webhooks drive everything. Nothing polls a provider.
 
@@ -63,7 +63,7 @@ queued event as a webhook. Migration `0005` must be applied.
 | Variable | Value |
 |---|---|
 | `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or `_FILE`) | the same value as on relay-control |
-| `RELAYCONTROL_BASE_URL` | relay-control's internal URL |
+| `RELAYCONTROL_BASE_URL` | relay-control's internal origin, with no path (a path is refused at startup) |
 | `MCP_EVENTS_CONCURRENCY` | optional, default 2: publisher slots, separate from `CONSUMER_CONCURRENCY` |
 | `GITHUB_WEBHOOK_SECRET` | the GitHub App's webhook secret |
 | `SLACK_SIGNING_SECRET` | the Slack app's signing secret (direct route) |
@@ -80,9 +80,17 @@ needed here.
 
 **Publish the webhook paths.** GitHub and Slack must reach
 `https://<ingress host>/api/v1/webhooks/github` and `/slack` (`/nango` too if
-used) from the internet. The Helm charts in AgentWorkforce/infra route only the
-Flows paths to this service (checked at `689d9c2`), so add a rule for the exact
-webhook paths to its port 3100, and allow the load balancer in
+used) from the internet. With the AgentWorkforce/infra charts, list the
+providers in one place:
+
+- shared EKS load balancer: `eksIngress.flows.webhooks: [github, slack]`
+  (`agent-relay` chart 0.7.154 or later), or
+  `EKS_ALB_RELAYFILE_CONTROL_WEBHOOKS=github,slack` for `eks-alb-ingress.sh`;
+- this service's own Ingress: `ingress.webhooks: [github, slack]`
+  (`relayfile-control` chart 0.2.0 or later).
+
+Older charts route only the Flows paths. There, or without the charts, add a
+rule for the exact webhook paths to port 3100. Allow the load balancer in
 `networkPolicy.ingressFrom`. A login proxy such as Cloudflare Access must not
 cover these paths: each request is authenticated by its signature. Do not
 publish the admin listener (3101). An unsigned `POST` should answer
@@ -188,7 +196,9 @@ Retries use the queue's schedule: 60 s doubling to 15 minutes, never sooner
 than `Retry-After`, `MAX_ATTEMPTS` per cycle, then `DLQ_MAX_PRESERVATION_CYCLES`
 more cycles, then the archive. After fixing the cause, replay archived events
 with `POST /api/v1/admin/dlq/replay {"ids": [...]}`; `GET /api/v1/admin/dlq`
-lists them. Replaying is safe: relay-control delivers an event once.
+lists them. relay-control delivers an event once for 7 days. The archive keeps
+events longer (14 days by default), so replaying one older than 7 days can wake
+a chat a second time.
 
 A workspace with `LANE_MAX_QUEUED` waiting events sheds further ones. Shed
 events, and ones the database refused, are logged as `mcp_event_not_queued`
@@ -200,3 +210,12 @@ Metrics (prefix `relayfile_control_`): `mcp_events_queued`,
 
 To turn it off, unset the token and restart. Events already waiting stay
 queued and are published if it is turned on again.
+
+**Rolling back to an image without the publisher.** An older image would send a
+waiting MCP event to Relayfile as if it were a webhook, so drain first:
+
+1. Wait until this returns 0:
+   `SELECT count(*) FROM webhook_envelopes WHERE kind = 'mcp-event' AND state <> 'done'`.
+2. Unset the token, restart every replica, and run the query again. If an event
+   arrived in between, set the token back and repeat.
+3. Deploy the older image. Do not replay archived `mcp-event` rows with it.
