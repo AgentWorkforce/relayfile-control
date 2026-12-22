@@ -5,7 +5,7 @@ import { Consumer } from "./consumer/consumer.ts";
 import { Sweeper } from "./consumer/sweeper.ts";
 import { pgDb } from "./db/db.ts";
 import { migrate } from "./db/migrate.ts";
-import { RefreshingEntitlement } from "./entitlement/entitlement.ts";
+import { entitlementFromConfig } from "./entitlement/entitlement.ts";
 import { jsonLogger } from "./observability/log.ts";
 import { RelayfileClient } from "./relayfile/client.ts";
 import { httpMcpEventsClient, publishMcpEvent } from "./mcp-events/publisher.ts";
@@ -23,14 +23,7 @@ async function main(): Promise<void> {
     logger.event("migrated", { area: "server", applied });
   }
 
-  const entitlement = new RefreshingEntitlement({
-    ...(config.RELAYCONTROL_BASE_URL ? { relaycontrolBaseUrl: config.RELAYCONTROL_BASE_URL } : {}),
-    ...(config.RELAYCONTROL_SERVICE_TOKEN ? { serviceToken: config.RELAYCONTROL_SERVICE_TOKEN } : {}),
-    ...(config.RELAYCONTROL_LICENSE_DOC ? { licenseDocument: config.RELAYCONTROL_LICENSE_DOC } : {}),
-    ...(config.RELAYCONTROL_LICENSE_FILE ? { licenseFile: config.RELAYCONTROL_LICENSE_FILE } : {}),
-    ...(config.RELAYCONTROL_LICENSE_PUBLIC_KEY ? { publicKey: config.RELAYCONTROL_LICENSE_PUBLIC_KEY } : {}),
-    graceSeconds: config.ENTITLEMENT_GRACE_SECONDS,
-  });
+  const entitlement = entitlementFromConfig(config, logger);
   const logEntitlement = async () => {
     const s = await entitlement.refresh();
     logger.event("entitlement", { area: "entitlement", entitled: s.entitled, source: s.source, reason: s.reason });

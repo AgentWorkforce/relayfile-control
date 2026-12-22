@@ -21,7 +21,7 @@ import { archiveExhausted } from "../src/queue/dlq.ts";
 import { StaticEntitlement } from "../src/entitlement/entitlement.ts";
 import { RelayfileClient } from "../src/relayfile/client.ts";
 import { envelope } from "./support/fixtures.ts";
-import { fakeRelayfile, FIXTURE, fixtureConfig, listen, newPglite, sign, startApp } from "./support/harness.ts";
+import { fakeRelayfile, FIXTURE, fixtureConfig, newPglite, sign, startApp } from "./support/harness.ts";
 
 function consumer(db: Awaited<ReturnType<typeof newPglite>>, cfg: Record<string, string> = {}, relayUrl?: string, handler?: EnvelopeHandler) {
   const config = fixtureConfig({ ...(relayUrl ? { RELAYFILE_BASE_URL: relayUrl } : {}), ...cfg });
@@ -178,23 +178,7 @@ describe("review fixes: config, entitlement, admin, observability", () => {
     assert.deepEqual(parseListen("127.0.0.1:3101"), { host: "127.0.0.1", port: 3101 });
   });
 
-  it("a definitive denial ends grace for good; an outage right after it does not re-entitle (P1)", async () => {
-    let mode: "yes" | "no" | "down" = "yes";
-    const srv = await listen((_req, res) => {
-      if (mode === "down") { res.writeHead(503); return res.end(); }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ capabilities: { relayfile: mode === "yes" } }));
-    });
-    const e = new RefreshingEntitlement({ relaycontrolBaseUrl: srv.url, serviceToken: "fixture", graceSeconds: 3600 });
-    assert.equal((await e.refresh()).entitled, true);
-    mode = "no";
-    assert.equal((await e.refresh()).entitled, false);
-    mode = "down";
-    assert.equal((await e.refresh()).entitled, false, "outage after a revocation stays revoked");
-    await srv.close();
-  });
-
-  it("a tampered licence ends grace (P1); remote needs a service token (P2)", async () => {
+  it("a tampered licence ends grace (P1)", async () => {
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const rawPub = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64");
     const claims = { v: 1, license_id: "00000000-0000-4000-8000-000000000002", customer: "f", issued_at: "2026-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z", features: ["relayfile"], seats: 1 };
@@ -209,12 +193,6 @@ describe("review fixes: config, entitlement, admin, observability", () => {
     await writeFile(file, `${Buffer.from(JSON.stringify({ ...claims, seats: 99 })).toString("base64url")}.${sig.toString("base64url")}`);
     const s = await e.refresh();
     assert.deepEqual([s.entitled, s.reason], [false, "license_bad_signature"]);
-    // P2 kept: an unauthenticated capability answer is never consulted. A bare base URL is Flows'
-    // (decision A: entitlement unconfigured → entitled); a token without a URL is configured and refused.
-    const noToken = new RefreshingEntitlement({ relaycontrolBaseUrl: "http://127.0.0.1:9", graceSeconds: 0, fetch: () => { throw new Error("must not fetch"); } });
-    assert.deepEqual([(await noToken.refresh()).source, noToken.isEntitled()], ["unconfigured", true]);
-    const noUrl = new RefreshingEntitlement({ serviceToken: "fixture-service-token", graceSeconds: 0 });
-    assert.deepEqual([(await noUrl.refresh()).reason, noUrl.isEntitled()], ["relaycontrol_base_url_missing", false]);
   });
 
   it("admin: a bad limit is 400 (not 503), and explicit replay ids default the limit to their count (P2)", async () => {

@@ -1,41 +1,20 @@
 import { createPublicKey, verify, type KeyObject } from "node:crypto";
 import { open } from "node:fs/promises";
-
-/** Read at most `max` bytes of a response body; null when it is larger. */
-async function readBounded(response: Response, max: number): Promise<string | null> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel().catch(() => undefined);
-      return null;
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
+import type { Config } from "../config.ts";
+import type { Logger } from "../observability/log.ts";
 
 /**
- * §11 entitlement: relayfile is a licence add-on. Entitlement is optional:
- * an installation that configures no source (no service token and no
- * licence document/file) is entitled, reported as `source: "unconfigured"`,
- * consistent with dropping self-host licence gating (decision A, 2026-11-09).
- * `RELAYCONTROL_BASE_URL` alone does not count: Flows share it with
- * introspection and the credential broker. Once a source is configured it
- * gates as before. Two sources, OR-ed:
- *  1. relaycontrol `GET /api/v1/license` with a service bearer, requiring
- *     `capabilities.relayfile === true`;
- *  2. an offline licence document verified locally (relaycontrol's format:
- *     `<base64url(payload JSON)>.<base64url(Ed25519 sig)>`, signature over
- *     `"relaycontrol-license-v1\n" + payload`), requiring `features ∋ relayfile`
- *     and `expires_at` in the future.
- * The last good result is honoured for ENTITLEMENT_GRACE_SECONDS so a
- * relaycontrol outage does not stop ingest.
+ * §11 entitlement: relayfile is a licence add-on, checked offline. With no
+ * licence document or file the installation is entitled, reported as
+ * `source: "unconfigured"` (decision A, 2026-11-09). With one, it is verified
+ * locally (`<base64url(payload JSON)>.<base64url(Ed25519 sig)>`, signature over
+ * `"relaycontrol-license-v1\n" + payload`) and must carry `features ∋ relayfile`
+ * and an `expires_at` in the future. The last good result is honoured for
+ * ENTITLEMENT_GRACE_SECONDS while the document cannot be read or its public
+ * key is unusable; a definitive refusal ends that at once.
+ *
+ * relay-control is not asked: it dropped licensing (relay-control#47), so the
+ * former `RELAYCONTROL_SERVICE_TOKEN` check could never pass (issue #28).
  */
 
 export const LICENSE_SIGNATURE_PREFIX = "relaycontrol-license-v1\n";
@@ -44,7 +23,7 @@ const MAX_DOCUMENT_BYTES = 16 * 1024;
 
 export type EntitlementStatus = {
   entitled: boolean;
-  source: "relaycontrol" | "license_document" | "grace" | "unconfigured" | null;
+  source: "license_document" | "grace" | "unconfigured" | null;
   reason: string;
   checkedAt: string | null;
   lastGoodAt: string | null;
@@ -119,13 +98,10 @@ export function verifyLicenseForRelayfile(document: string, publicKey: KeyObject
 }
 
 export type RefreshingEntitlementOptions = {
-  relaycontrolBaseUrl?: string;
-  serviceToken?: string;
   licenseDocument?: string;
   licenseFile?: string;
   publicKey?: string;
   graceSeconds: number;
-  fetch?: typeof fetch;
   now?: () => number;
 };
 
@@ -134,17 +110,15 @@ export const UNCONFIGURED_REASON = "no_entitlement_source_configured";
 export class RefreshingEntitlement implements Entitlement {
   private state: EntitlementStatus;
   private lastGoodMs: number | null = null;
-  /** True when a service token or a licence document/file is set. */
+  /** True when a licence document or file is set. */
   readonly configured: boolean;
-  private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private key: KeyObject | null = null;
   private keyError: string | null = null;
 
   constructor(private readonly opts: RefreshingEntitlementOptions) {
-    this.fetchImpl = opts.fetch ?? fetch;
     this.now = opts.now ?? (() => Date.now());
-    this.configured = Boolean(opts.serviceToken || opts.licenseDocument || opts.licenseFile);
+    this.configured = Boolean(opts.licenseDocument || opts.licenseFile);
     // Unconfigured is entitled from construction so nothing is refused before the first refresh.
     this.state = this.configured
       ? { entitled: false, source: null, reason: "not_checked", checkedAt: null, lastGoodAt: null }
@@ -166,30 +140,7 @@ export class RefreshingEntitlement implements Entitlement {
     return { ...this.state };
   }
 
-  private async checkRemote(): Promise<{ ok: boolean; reason: string } | null> {
-    // The remote source is configured by the service token; a bare base URL is Flows' (unconfigured here).
-    if (!this.opts.serviceToken) return null;
-    if (!this.opts.relaycontrolBaseUrl) return { ok: false, reason: "relaycontrol_base_url_missing" };
-    try {
-      const response = await this.fetchImpl(new URL("/api/v1/license", this.opts.relaycontrolBaseUrl), {
-        headers: { authorization: `Bearer ${this.opts.serviceToken}` },
-        redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (response.status !== 200) {
-        await response.body?.cancel().catch(() => undefined);
-        return { ok: false, reason: `relaycontrol_status_${response.status}` };
-      }
-      const text = await readBounded(response, 64 * 1024);
-      if (text === null) return { ok: false, reason: "relaycontrol_response_too_large" };
-      const body = JSON.parse(text) as { capabilities?: { relayfile?: unknown } };
-      return body.capabilities?.relayfile === true ? { ok: true, reason: "relaycontrol_capability" } : { ok: false, reason: "relaycontrol_not_entitled" };
-    } catch {
-      return { ok: false, reason: "relaycontrol_unreachable" };
-    }
-  }
-
-  private async checkDocument(): Promise<{ ok: boolean; reason: string } | null> {
+  private async checkDocument(): Promise<{ ok: boolean; reason: string }> {
     let doc = this.opts.licenseDocument;
     if (!doc && this.opts.licenseFile) {
       try {
@@ -206,7 +157,8 @@ export class RefreshingEntitlement implements Entitlement {
         return { ok: false, reason: "license_file_unreadable" };
       }
     }
-    if (!doc) return null;
+    // An empty file (say, half-way through a rotation) is an outage, not a refusal: grace still applies.
+    if (!doc) return { ok: false, reason: "license_file_empty" };
     if (!this.key) return { ok: false, reason: this.keyError ?? "license_public_key_missing" };
     const check = verifyLicenseForRelayfile(doc, this.key, this.now());
     return check.ok ? { ok: true, reason: "license_document_valid" } : { ok: false, reason: check.reason };
@@ -218,25 +170,24 @@ export class RefreshingEntitlement implements Entitlement {
       this.state = { entitled: true, source: "unconfigured", reason: UNCONFIGURED_REASON, checkedAt: new Date(nowMs).toISOString(), lastGoodAt: null };
       return this.status();
     }
-    const [remote, document] = await Promise.all([this.checkRemote(), this.checkDocument()]);
+    const document = await this.checkDocument();
     const checkedAt = new Date(nowMs).toISOString();
-    if (remote?.ok || document?.ok) {
+    if (document.ok) {
       this.lastGoodMs = nowMs;
       this.state = {
         entitled: true,
-        source: remote?.ok ? "relaycontrol" : "license_document",
-        reason: (remote?.ok ? remote.reason : document?.reason) ?? "entitled",
+        source: "license_document",
+        reason: document.reason,
         checkedAt,
         lastGoodAt: checkedAt,
       };
       return this.status();
     }
-    const reason = [remote?.reason, document?.reason].filter(Boolean).join(",") || UNCONFIGURED_REASON;
+    const { reason } = document;
     // A definitive "not entitled" answer (or a tampered/invalid licence) ends grace for good:
     // the last good result is forgotten, so a later outage cannot re-entitle. Only unavailability is covered.
-    const DEFINITIVE = new Set(["relaycontrol_not_entitled", "license_expired", "license_missing_feature", "license_bad_signature", "license_malformed", "license_too_large"]);
-    const definitive = DEFINITIVE.has(remote?.reason ?? "") || DEFINITIVE.has(document?.reason ?? "");
-    if (definitive) this.lastGoodMs = null;
+    const DEFINITIVE = new Set(["license_expired", "license_missing_feature", "license_bad_signature", "license_malformed", "license_too_large"]);
+    if (DEFINITIVE.has(reason)) this.lastGoodMs = null;
     const inGrace = this.lastGoodMs !== null && nowMs - this.lastGoodMs <= this.opts.graceSeconds * 1000;
     this.state = {
       entitled: inGrace,
@@ -247,4 +198,17 @@ export class RefreshingEntitlement implements Entitlement {
     };
     return this.status();
   }
+}
+
+/** The configured entitlement. Logs once when the retired online check's token is still set; it changes nothing. */
+export function entitlementFromConfig(config: Config, logger: Logger): RefreshingEntitlement {
+  if (config.RELAYCONTROL_SERVICE_TOKEN) {
+    logger.event("setting_ignored", { area: "entitlement", setting: "RELAYCONTROL_SERVICE_TOKEN", reason: "online_licence_check_removed" });
+  }
+  return new RefreshingEntitlement({
+    ...(config.RELAYCONTROL_LICENSE_DOC ? { licenseDocument: config.RELAYCONTROL_LICENSE_DOC } : {}),
+    ...(config.RELAYCONTROL_LICENSE_FILE ? { licenseFile: config.RELAYCONTROL_LICENSE_FILE } : {}),
+    ...(config.RELAYCONTROL_LICENSE_PUBLIC_KEY ? { publicKey: config.RELAYCONTROL_LICENSE_PUBLIC_KEY } : {}),
+    graceSeconds: config.ENTITLEMENT_GRACE_SECONDS,
+  });
 }

@@ -572,25 +572,21 @@ pause flag.
 ## 11. Entitlement (relayfile is a licence add-on)
 
 Entitlement is optional (decision A, 2026-11-09, consistent with dropping
-self-host licence gating): with no source configured (no
-`RELAYCONTROL_SERVICE_TOKEN` and no `RELAYCONTROL_LICENSE_DOC`/`_FILE`) the
-installation is entitled and `/readyz` reports
-`entitlement: {entitled: true, source: "unconfigured"}`. A bare
-`RELAYCONTROL_BASE_URL` does not configure a source (Flows share it). Once a
-source is configured, relayfile-control refuses to run its ingress unless the
-installation is entitled to `relayfile`:
+self-host licence gating): with no licence document
+(`RELAYCONTROL_LICENSE_DOC`/`_FILE`) the installation is entitled and `/readyz`
+reports `entitlement: {entitled: true, source: "unconfigured"}`. relay-control
+is not asked: it dropped licensing, so the former online check
+(`RELAYCONTROL_SERVICE_TOKEN`) was removed on 2026-12-22 (issue #28), and that
+setting is now ignored with one log line at startup. With a document set,
+relayfile-control refuses to run its ingress unless the document grants
+`relayfile`:
 
-- At start and every `ENTITLEMENT_REFRESH_SECONDS` (default 300) it reads
-  `GET <RELAYCONTROL_BASE_URL>/api/v1/license` (relaycontrol feature-switch
-  DTO, PR #37) with a service bearer `RELAYCONTROL_SERVICE_TOKEN`, and requires
-  `capabilities.relayfile === true`.
-- Offline: it also accepts the licence document directly
-  (`RELAYCONTROL_LICENSE_DOC` or a file) and verifies it locally: Ed25519 over
-  `"relaycontrol-license-v1\n" + payload` with the public key published by
-  relaycontrol (`RELAYCONTROL_LICENSE_PUBLIC_KEY`), checking `expires_at` and
-  `features ∋ relayfile`. The two sources are OR-ed; the last good result is
-  cached with `ENTITLEMENT_GRACE_SECONDS` (default 86 400) so a relaycontrol
-  outage does not stop ingest.
+- At start and every `ENTITLEMENT_REFRESH_SECONDS` (default 300) it verifies the
+  document locally: Ed25519 over `"relaycontrol-license-v1\n" + payload` with
+  `RELAYCONTROL_LICENSE_PUBLIC_KEY`, checking `expires_at` and
+  `features ∋ relayfile`. While the file cannot be read or the key is unusable,
+  the last good result holds for `ENTITLEMENT_GRACE_SECONDS` (default 86 400).
+  It is kept in memory, so a restart loses it.
 - Not entitled: ingress returns `403 {"error":"feature_not_licensed"}` and the
   consumer pauses (rows stay queued); `/readyz` says why.
 - Capability `provider_writes`: decided 2026-11-08 (Khaliq): OSS Relayfile
@@ -615,7 +611,7 @@ installation is entitled to `relayfile`:
   internal ClusterIP for admin/metrics, the shared RDS/Postgres (own database
   `relayfile_control`), Secret refs: `RELAYFILE_INTERNAL_HMAC_SECRET` (same
   Secret as the relayfile server), per-ingress webhook secrets,
-  `RELAYCONTROL_SERVICE_TOKEN`, `RELAYFILE_CONTROL_ADMIN_TOKEN`. Secret
+  `RELAYFILE_CONTROL_ADMIN_TOKEN`. Secret
   creation is a human gate. No egress except to Relayfile and relaycontrol.
 - **Hosted**: same image, `ROLE=ingress` ×N behind the load balancer and
   `ROLE=consumer` ×M; one Postgres. Ingress hostname replaces the Cloudflare
@@ -724,10 +720,9 @@ runbook. Each PR is a draft until Khaliq un-drafts; Khaliq merges.
    one-line confirmation.
 4. (helm lane) Chart home: standalone `relayfile-control` or sub-chart of the
    relayfile add-on.
-5. (relaycontrol, me) Service token for `/api/v1/license` and the licence
-   public key env name: `RELAYCONTROL_SERVICE_TOKEN` and
-   `RELAYCONTROL_LICENSE_PUBLIC_KEY` (PEM or base64 raw 32 bytes); the
-   relaycontrol side is not implemented yet.
+5. (closed 2026-12-22) relaycontrol will not serve `/api/v1/license`; see §11.
+   The licence public key is `RELAYCONTROL_LICENSE_PUBLIC_KEY` (PEM or base64
+   raw 32 bytes).
 
 ### 14.1 Implementation rulings (PR 1, 2026-11-08)
 
