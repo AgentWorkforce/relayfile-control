@@ -8,6 +8,7 @@ import { migrate } from "./db/migrate.ts";
 import { RefreshingEntitlement } from "./entitlement/entitlement.ts";
 import { jsonLogger } from "./observability/log.ts";
 import { RelayfileClient } from "./relayfile/client.ts";
+import { httpMcpEventsClient, publishMcpEvent } from "./mcp-events/publisher.ts";
 import { buildFlows } from "./flows/wiring.ts";
 
 async function main(): Promise<void> {
@@ -58,12 +59,25 @@ async function main(): Promise<void> {
   listen(app.adminHandler, config.ADMIN_LISTEN, "admin");
 
   let consumer: Consumer | null = null;
+  let mcpPublisher: Consumer | null = null;
   let sweeper: Sweeper | null = null;
   if (config.ROLE !== "ingress") {
     // A consumer without the Relayfile secret would claim and dead-letter every envelope.
     if (!config.RELAYFILE_INTERNAL_HMAC_SECRET) throw new Error("RELAYFILE_INTERNAL_HMAC_SECRET is required for ROLE=consumer|all");
     const relayfile = new RelayfileClient({ hmacSecret: config.RELAYFILE_INTERNAL_HMAC_SECRET, retry503: config.RELAYFILE_BACKPRESSURE_RETRY_503 });
-    consumer = new Consumer({ db, config, logger, metrics: app.metrics, entitlement, cooldowns: app.cooldowns, relayfile,
+    const mcpToken = config.SELFHOST_MCP_PROVIDER_EVENTS_TOKEN;
+    const mcpClient = mcpToken && config.RELAYCONTROL_BASE_URL ? httpMcpEventsClient({ baseUrl: config.RELAYCONTROL_BASE_URL, token: mcpToken }) : null;
+    logger.event("mcp_events_publisher", {
+      area: "mcp-events",
+      enabled: mcpClient !== null,
+      ...(mcpClient ? {} : { missing: mcpToken ? "RELAYCONTROL_BASE_URL" : "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN" }),
+    });
+    if (mcpClient) {
+      mcpPublisher = new Consumer({ db, config, logger, metrics: app.metrics, entitlement, cooldowns: app.cooldowns, relayfile: null,
+        queue: "mcp-events", concurrency: config.MCP_EVENTS_CONCURRENCY, handler: publishMcpEvent(mcpClient) });
+      mcpPublisher.start();
+    }
+    consumer = new Consumer({ db, config, logger, metrics: app.metrics, entitlement, cooldowns: app.cooldowns, relayfile, mcpEvents: mcpClient !== null,
       ...(flows?.deps.store.providerIntegrations ? { onSlackEvent: async input => { await flows.deps.store.providerIntegrations!.ingestSlack(input); } } : {}),
     });
     sweeper = new Sweeper({ db, config, logger, metrics: app.metrics, cooldowns: app.cooldowns, depth: app.depth });
@@ -77,7 +91,7 @@ async function main(): Promise<void> {
     if (approvalTimer) clearInterval(approvalTimer);
     sweeper?.stop();
     await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
-    await consumer?.stop();
+    await Promise.all([consumer?.stop(), mcpPublisher?.stop()]);
     await flows?.outbox.stop();
     await approvalDrain;
     await db.close();

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
-export type EnvelopeKind = "nango-forward" | "nango-sync" | "nango-auth" | "provider-webhook" | "hookdeck-raw";
+/** Every kind but `mcp-event` is a received webhook; `mcp-event` is one queued for relay-control (docs/mcp-events-publisher.md). */
+export type EnvelopeKind = "nango-forward" | "nango-sync" | "nango-auth" | "provider-webhook" | "hookdeck-raw" | "mcp-event";
 export type Ingress = "github" | "nango" | "hookdeck" | "slack" | "linear";
 export type EnvelopeState = "queued" | "leased" | "done" | "dead";
 
@@ -62,7 +63,7 @@ export function dedupeKey(parts: readonly string[]): string {
 /** Headers kept on the envelope: lower-cased, allow-listed, never Authorization. */
 const HEADER_ALLOW = [
   /^x-github-(delivery|event|hook-id|hook-installation-target-id|hook-installation-target-type)$/,
-  /^x-nango-(delivery-id|webhook-id)$/,
+  /^x-nango-(delivery-id|webhook-id|webhook-unverified)$/,
   /^webhook-id$/,
   /^x-hookdeck-(eventid|event-id|source-name|source-id|attempt-count)$/,
   /^x-gitlab-(event|event-uuid|instance)$/,

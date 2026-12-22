@@ -12,6 +12,7 @@ import { type RelayfileBackpressureError, RelayfileServerError } from "../relayf
 import { type RelayfileClient, RelayfileUnexpectedStatusError, TerminalHandlerError } from "../relayfile/client.ts";
 import { type EnvelopeHandler, forwardEnvelope, RetryableHandlerError } from "./envelope-handler.ts";
 import { backpressureRetryAfterSeconds, detectRelayfileBackpressure } from "./failure.ts";
+import { McpPublishError } from "../mcp-events/publisher.ts";
 import { handlerDeadlineMs } from "./policy.ts";
 
 export class HandlerTimeoutError extends Error {
@@ -34,6 +35,12 @@ export type ConsumerDeps = {
   random?: () => number;
   /** Override the deadline table (tests). */
   deadlineMs?: (provider: string) => number;
+  /** Rows this consumer claims; the MCP Events publisher runs as its own consumer with its own slots. Default "webhooks". */
+  queue?: "webhooks" | "mcp-events";
+  /** Worker slots. Default CONSUMER_CONCURRENCY. */
+  concurrency?: number;
+  /** Queue candidate MCP events for the publisher (webhooks consumer only). */
+  mcpEvents?: boolean;
 };
 
 export type Disposition = "ack" | "ack_terminal" | "retry" | "dead" | "fanout" | "relane" | "lease_lost";
@@ -68,7 +75,7 @@ export class Consumer {
   start(): void {
     if (this.running) return;
     this.running = true;
-    for (let i = 0; i < this.deps.config.CONSUMER_CONCURRENCY; i += 1) this.slots.push(this.slot(i));
+    for (let i = 0; i < (this.deps.concurrency ?? this.deps.config.CONSUMER_CONCURRENCY); i += 1) this.slots.push(this.slot(i));
   }
 
   async stop(): Promise<void> {
@@ -98,6 +105,7 @@ export class Consumer {
       leaseSeconds: this.deps.config.LEASE_SECONDS,
       perLaneMax: this.deps.config.PER_LANE_MAX_INFLIGHT,
       cooldownEnabled: this.deps.config.COOLDOWN_ENABLED,
+      queue: this.deps.queue ?? "webhooks",
     });
     if (!row) return false;
     await this.process(row, worker);
@@ -149,6 +157,7 @@ export class Consumer {
           worker,
           signal: abort.signal,
           onSlackEvent: this.deps.onSlackEvent,
+          mcpEvents: this.deps.mcpEvents ?? false,
         }),
         timeout,
       ]);
@@ -178,7 +187,7 @@ export class Consumer {
     }
 
     const code = typeof fields.code === "string" ? fields.code : "none";
-    metrics.inc("consume_total", { provider: row.provider.split("-")[0] ?? row.provider, disposition, code });
+    metrics.inc("consume_total", { provider: row.provider.split("-")[0] ?? row.provider, disposition, code, ...(row.kind === "mcp-event" ? { queue: "mcp-events" } : {}) });
     logger.event("consume_outcome", {
       area: "consumer",
       requestId: row.request_id,
@@ -186,6 +195,7 @@ export class Consumer {
       laneHash: laneHash(row.workspace_id ?? row.lane),
       provider: row.provider,
       ingress: row.ingress,
+      kind: row.kind,
       disposition,
       attempts: row.attempts,
       durationMs: Date.now() - started,
@@ -231,6 +241,9 @@ export class Consumer {
       fields = { code: "relayfile_server_error", status: error.status, surface: error.surface, relayfileReason: error.relayfileReason };
     } else if (error instanceof HandlerTimeoutError) {
       fields = { code: "handler_deadline_exceeded", deadlineMs: error.deadlineMs };
+    } else if (error instanceof McpPublishError) {
+      retryAfterSeconds = error.retryAfterSeconds;
+      fields = { code: error.code, status: error.status, reason: error.reason, retryAfterSeconds };
     } else if (error instanceof RetryableHandlerError) {
       fields = { code: error.code };
     } else {

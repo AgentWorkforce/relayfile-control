@@ -155,6 +155,14 @@ export const ConfigSchema = z.object({
   ENTITLEMENT_REFRESH_SECONDS: int(300, 5, 86_400),
   ENTITLEMENT_GRACE_SECONDS: int(86_400, 0, 30 * 86_400),
 
+  // MCP Events publisher (docs/mcp-events-publisher.md).
+  /**
+   * The value of the same name on relay-control (at least 32 bytes). With
+   * RELAYCONTROL_BASE_URL it turns on publishing verified provider events.
+   */
+  SELFHOST_MCP_PROVIDER_EVENTS_TOKEN: longSecret,
+  MCP_EVENTS_CONCURRENCY: int(2, 1, 64),
+
   // Flows API (README "Flows API").
   /**
    * This service's public origin. Sent as `aud` when introspecting
@@ -214,6 +222,7 @@ export const ConfigSchema = z.object({
     "RELAYFILE_CONTROL_BROKER_SECRET",
     "RELAYFILE_CONTROL_TELEMETRY_SECRET",
     "RELAYFILE_CONTROL_RUNTIME_VERIFY_SECRET",
+    "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN",
   ] as const;
   distinct.forEach((key, index) => {
     const value = c[key];
@@ -221,13 +230,17 @@ export const ConfigSchema = z.object({
     const twin = distinct.slice(0, index).find((other) => c[other] === value);
     if (twin) ctx.addIssue({ code: "custom", path: [key], message: `must differ from ${twin}` });
   });
-  // Flows join route paths onto RELAYCONTROL_BASE_URL, so they need a bare
-  // origin. Without Flows only the entitlement client uses it, and a path
-  // there was always tolerated.
+  // Flows and the MCP events publisher join route paths onto
+  // RELAYCONTROL_BASE_URL, so they need a bare origin. Without them only the
+  // entitlement client uses it, and a path there was always tolerated.
   if (c.RELAYCONTROL_BASE_URL !== undefined) {
     if (c.FLOWS_ENABLED) {
       if (!parseOrigin(c.RELAYCONTROL_BASE_URL)) {
         ctx.addIssue({ code: "custom", path: ["RELAYCONTROL_BASE_URL"], message: "must be an absolute http(s) origin when FLOWS_ENABLED" });
+      }
+    } else if (c.SELFHOST_MCP_PROVIDER_EVENTS_TOKEN !== undefined) {
+      if (!parseOrigin(c.RELAYCONTROL_BASE_URL)) {
+        ctx.addIssue({ code: "custom", path: ["RELAYCONTROL_BASE_URL"], message: "must be an absolute http(s) origin when SELFHOST_MCP_PROVIDER_EVENTS_TOKEN is set" });
       }
     } else if (!isHttpUrl(c.RELAYCONTROL_BASE_URL)) {
       ctx.addIssue({ code: "custom", path: ["RELAYCONTROL_BASE_URL"], message: "must be an absolute http(s) URL" });
@@ -255,6 +268,7 @@ export type Config = z.infer<typeof ConfigSchema>;
 
 /** Secrets that may also be given as a file path in `<NAME>_FILE`. */
 export const FILE_SECRETS = [
+  "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN",
   "RELAYCONTROL_INTROSPECT_SECRET",
   "RELAYFILE_CONTROL_BROKER_SECRET",
   "RELAYFILE_CONTROL_TELEMETRY_SECRET",
@@ -306,6 +320,7 @@ const SECRET_KEYS = new Set<keyof Config>([
   "RELAYCONTROL_SERVICE_TOKEN",
   "RELAYCONTROL_LICENSE_DOC",
   "DATABASE_URL",
+  "SELFHOST_MCP_PROVIDER_EVENTS_TOKEN",
   "RELAYCONTROL_INTROSPECT_SECRET",
   "RELAYFILE_CONTROL_BROKER_SECRET",
   "RELAYFILE_CONTROL_TELEMETRY_SECRET",
