@@ -98,6 +98,12 @@ export const ConfigSchema = z.object({
   HOOKDECK_WEBHOOK_SECRET: secrets,
   DROPBOX_APP_SECRET: secrets,
   SLACK_SIGNING_SECRET: secrets,
+  // Pin pairs, never the cross-product of workspaces and channels.
+  SLACK_WEBHOOK_PUBLIC_CHANNELS: z.string().max(8192)
+    .transform(value => value.split(","))
+    .refine(pairs => pairs.every(pair => /^T[A-Z0-9]{8,31}:C[A-Z0-9]{8,31}$/.test(pair))
+      && new Set(pairs).size === pairs.length)
+    .optional(),
   LINEAR_WEBHOOK_SECRET: secrets,
 
   // §2.2 bounds.

@@ -14,7 +14,7 @@ test("OpenAPI distinguishes filtered deliveries from queued and ignored response
   const { oneOf } = components.responses.Ingress202.content["application/json"].schema;
   assert.ok(oneOf.some((variant: { $ref: string }) => variant.$ref === "#/components/schemas/Dropped"));
   const { Dropped, Ignored } = components.schemas;
-  assert.deepEqual(Dropped.properties.reason.enum, ["missing_nango_provider_identifier", reason]);
+  assert.deepEqual(Dropped.properties.reason.enum, ["missing_nango_provider_identifier", reason, "slack_channel_filtered"]);
   // With optional discriminators, a durable acknowledgment would match all three variants.
   assert.ok(Dropped.required.includes("dropped"));
   assert.ok(Ignored.required.includes("ignored"));

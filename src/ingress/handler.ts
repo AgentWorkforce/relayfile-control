@@ -192,6 +192,29 @@ function inGitHubScope(ingress: Ingress, body: unknown, ids: readonly number[]):
   return typeof repo.id === "number" && ids.includes(repo.id);
 }
 
+function objectRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// A C prefix alone cannot establish public visibility. Require positive
+// evidence on the signed event as well as an operator-approved pair.
+function inSlackScope(body: unknown, pairs: readonly string[]): boolean {
+  if (!objectRecord(body) || body.type !== "event_callback" || typeof body.team_id !== "string"
+    || !objectRecord(body.event) || "payload" in body || "body" in body || "request" in body) return false;
+  const event = body.event;
+  return (event.type === "message" || event.type === "app_mention")
+    && event.channel_type === "channel" && typeof event.channel === "string"
+    && event.subtype !== "message_changed" && event.subtype !== "message_deleted"
+    && pairs.includes(body.team_id + ":" + event.channel);
+}
+
+function slackForward(body: unknown, headers: Record<string, string | string[] | undefined>): boolean {
+  if (headers["x-slack-signature"] || headers["x-slack-request-timestamp"]) return true;
+  if (!objectRecord(body)) return false;
+  return [body, body.payload].some(value => objectRecord(value) &&
+    (value.type === "event_callback" || (typeof value.team_id === "string" && objectRecord(value.event))));
+}
+
 async function processWebhook(
   req: IncomingMessage,
   ingress: Ingress,
@@ -255,6 +278,16 @@ async function processWebhook(
     deps.metrics.inc("ingest_dropped_total", { ingress, reason: classified.reason });
     deps.logger.event("ingress_dropped", { area: "ingress", requestId, ingress, reason: classified.reason, connectionId: classified.connectionId ?? undefined });
     return { status: 202, body: { accepted: true, dropped: true, reason: classified.reason }, reason: classified.reason };
+  }
+
+  const channels = config.SLACK_WEBHOOK_PUBLIC_CHANNELS;
+  if (channels && (ingress === "slack" ? !inSlackScope(parsed, channels) :
+    (ingress === "nango" || ingress === "hookdeck") &&
+      (providerFamily(classified.provider) === "slack" || slackForward(parsed, headers)))) {
+    const reason = "slack_channel_filtered";
+    deps.metrics.inc("ingest_dropped_total", { ingress, reason });
+    deps.logger.event("ingress_dropped", { area: "ingress", requestId, ingress, reason });
+    return { status: 202, body: { accepted: true, dropped: true, reason }, reason };
   }
 
   const repositoryIds = config.GITHUB_WEBHOOK_REPOSITORY_IDS;

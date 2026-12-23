@@ -87,6 +87,11 @@ paths:
         "503": { $ref: "#/components/responses/Ingress503" }
   /api/v1/webhooks/slack:
     post:
+      description: |
+        When SLACK_WEBHOOK_PUBLIC_CHANNELS is set, only signed message and
+        app_mention callbacks with channel_type channel in a listed workspace
+        and channel pair can enter the queue. Other callbacks return 202
+        slack_channel_filtered before storage. Signed URL verification stays available.
       summary: Slack Events API (x-slack-signature v0, ±300 s); url_verification answered 200 {challenge}
       requestBody: { $ref: "#/components/requestBodies/Raw1MiB" }
       responses:
@@ -1368,7 +1373,7 @@ components:
       properties:
         accepted: { const: true }
         dropped: { const: true }
-        reason: { enum: [missing_nango_provider_identifier, github_repository_filtered] }
+        reason: { enum: [missing_nango_provider_identifier, github_repository_filtered, slack_channel_filtered] }
     Ignored:
       type: object
       required: [accepted, ignored, reason]
