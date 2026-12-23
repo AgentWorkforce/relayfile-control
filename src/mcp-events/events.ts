@@ -1,4 +1,4 @@
-import { exceededMcpEventDetailLimit, MCP_EVENT_CATALOG_VERSION, MCP_EVENT_REGISTRY, type McpEventFields, type McpEventInput } from "@relayfile/mcp-events";
+import { exceededMcpEventDetailLimit, MCP_EVENT_CATALOG_VERSION, MCP_EVENT_REGISTRY, type McpEventFields, type McpEventInput, type McpEventRecordRef } from "@relayfile/mcp-events";
 import { providerFamily } from "../envelope/classify.ts";
 import type { EnvelopeRow } from "../envelope/model.ts";
 import { TerminalHandlerError } from "../relayfile/client.ts";
@@ -26,6 +26,8 @@ export type McpProviderEvent = {
   summary: string;
   truncated?: true;
   detail: Record<string, unknown>;
+  /** What the event is about, when the package names it: two deliveries for one workflow run attempt share its `id`. */
+  recordRef?: McpEventRecordRef;
 };
 
 /** One unwrapped provider event, before the registry has said which MCP events it is. */
@@ -105,6 +107,7 @@ function inferGitHubKind(body: Record<string, unknown>): string | null {
     if (isObject(body.comment)) return "pull_request_review_comment";
     return isObject(body.review) ? "pull_request_review" : "pull_request";
   }
+  if (isObject(body.workflow_run)) return "workflow_run";
   if (isObject(body.issue)) return isObject(body.comment) ? "issue_comment" : "issues";
   return typeof body.ref === "string" && typeof body.before === "string" && typeof body.after === "string" ? "push" : null;
 }
@@ -231,7 +234,7 @@ export async function mcpProviderEventsFrom(
       const occurrence = await entry.declaration.normalize({ workspaceId, connectionId: row.connection_id, eventType: source.eventType, payload: source.payload, deliveryId: source.deliveryId });
       if (!occurrence) continue;
       ({ sourceId } = occurrence);
-      const { fields, truncated } = entry.projectFields(occurrence.data, occurrence);
+      const { fields, recordRef, truncated } = entry.projectFields(occurrence.data, occurrence);
       const detail = entry.declaration.detail(occurrence);
       const limit = exceededMcpEventDetailLimit(detail);
       if (limit) throw new RangeError(limit);
@@ -249,6 +252,7 @@ export async function mcpProviderEventsFrom(
         summary: entry.declaration.summarize(occurrence),
         ...(truncated ? { truncated: true as const } : {}),
         detail,
+        ...(recordRef ? { recordRef } : {}),
       });
     } catch (error) {
       // Any other error, a bug included, is retried and then archived, so it can be replayed once fixed.

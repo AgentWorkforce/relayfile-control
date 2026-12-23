@@ -17,6 +17,7 @@ GitHub / Slack / Nango ──▶ ingress (signature) ──▶ queue ──▶ R
 | `github.pull_request` | `pull_request`, `pull_request_review`, `pull_request_review_comment`, and `issue_comment` on a pull request |
 | `github.issue` | `issues`, and `issue_comment` on a plain issue |
 | `github.branch` | `push` to a branch (created, updated or deleted); not tags |
+| `github.workflow_run` | `workflow_run`, once a run has completed; not requested or in progress |
 | `slack.message.created` | `message` and `app_mention`; not edits, deletions, the app's own posts, bots without an identity, or bot posts forwarded without Slack's outer envelope |
 
 Provider webhooks drive everything. Nothing polls a provider.
@@ -29,8 +30,15 @@ sends relay-control's version 2 envelope (its `docs/mcp-oauth.md`). The envelope
 is built again on each attempt from the stored webhook, so a retry after an
 upgrade uses the new catalogue and keeps the same `sourceId`.
 
-A new GitHub event in the package needs no code here, only a new pin. Deploy
-relay-control with that event first.
+A new GitHub event in the package usually needs only a new pin here. A GitHub
+event forwarded without its `x-github-event` header is recognised from its body,
+so a new kind also needs a rule for that. Deploy relay-control with the event
+first.
+
+For a workflow run, `headSha` is the commit GitHub reports for the run, which is
+not always the one a job checked out. The envelope's `recordRef.id` names the run
+attempt. Two deliveries can describe one attempt, and an older attempt can arrive
+after a newer one, so check both values before acting on a result.
 
 ## Restrict GitHub intake before storage
 
@@ -161,10 +169,11 @@ On the App's settings page:
   Secret: the value of `GITHUB_WEBHOOK_SECRET`.
 - **Repository permissions**: Pull requests, read; Issues, read (GitHub sends
   pull request conversation comments as issue comments); Contents, read (for
-  branches).
+  branches); Actions, read (for workflow runs).
 - **Subscribe to events**: Pull request, Pull request review, Pull request
-  review comment, Issue comment, Issues, Push. Leave out Issues or Push if no
-  chat needs `github.issue` or `github.branch`.
+  review comment, Issue comment, Issues, Push, Workflow run. Leave out Issues,
+  Push or Workflow run if no chat needs `github.issue`, `github.branch` or
+  `github.workflow_run`.
 - Install the App on the repositories. Owners of existing installations must
   accept added permissions.
 
@@ -261,10 +270,11 @@ longer (14 days by default), so replaying one older than 7 days can wake a chat
 a second time.
 
 An event's time is the provider's. If the webhook gives none, as for a created
-or deleted branch, it is when the webhook first arrived, and stays the same for
-retries and replays. If GitHub redelivers a webhook after its stored copy has
-been cleaned up (`ENVELOPE_RETENTION_SECONDS`), the event gets a new arrival
-time but keeps its `sourceId`.
+or deleted branch or a deleted issue or comment, it is when the webhook first
+arrived, and stays the same for retries and replays. If GitHub redelivers a
+webhook after its stored copy has been cleaned up
+(`ENVELOPE_RETENTION_SECONDS`), the event gets a new arrival time but keeps its
+`sourceId`.
 
 A workspace with `LANE_MAX_QUEUED` waiting events sheds further ones. Shed
 events, and ones the database refused, are logged as `mcp_event_not_queued`
