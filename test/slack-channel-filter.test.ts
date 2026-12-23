@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { redactedConfig } from "../src/config.ts";
 import { upsertBinding } from "../src/bindings/store.ts";
 import { fixtureConfig, sign, startApp } from "./support/harness.ts";
 
@@ -26,6 +27,8 @@ test("direct Slack scope cannot start with any forwarding credential", () => {
 
 test("signed Slack scope filters before storage and keeps approved messages, mentions and replies", async t => {
   const config = fixtureConfig({ ...direct, SLACK_WEBHOOK_PUBLIC_CHANNELS: pair + ",T9999999999:C9999999999", INLINE_PAYLOAD_MAX_BYTES: "1024" });
+  assert.equal(redactedConfig(config).SLACK_WEBHOOK_PUBLIC_CHANNELS, "set");
+  assert.doesNotMatch(JSON.stringify(redactedConfig(config)), /T0123456789|C0123456789/);
   const app = await startApp({ config });
   t.after(() => app.close());
   await upsertBinding(app.db, { workspaceId: "rw_test", provider: "slack", connectionId: "sl", nativeIds: { team_id: "T0123456789" } });
