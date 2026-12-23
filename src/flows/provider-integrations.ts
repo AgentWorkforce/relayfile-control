@@ -139,6 +139,7 @@ export class FlowProviderIntegrations {
     private readonly keys: EncryptionKeyring,
     private readonly broker: FlowProviderClient,
     private readonly queueWaitMs: number,
+    private readonly scopedSlackIngress = false,
   ) {}
 
   private async run(runId: string): Promise<Run> {
@@ -389,6 +390,9 @@ export class FlowProviderIntegrations {
     const actor = this.identity(run);
     let target: z.infer<typeof binding>;
     if (!wait.delivery) {
+      // Scoped intake drops DMs and reactions. Never invite an answer we
+      // cannot consume. Existing ambiguous posts remain lookup-only.
+      if (this.scopedSlackIngress) fail("slack_approval_ingress_restricted");
       const user = /^(?:slack:)?@?([A-Za-z0-9][A-Za-z0-9._-]{0,99})$/.exec(
         wait.recipient,
       );
@@ -467,7 +471,9 @@ export class FlowProviderIntegrations {
       wait.status === "delivered"
         ? "Waiting for your answer in Slack. Reply yes or no to the approval question."
         : wait.status === "failed"
-          ? "The approval question could not be delivered to Slack. Fix the recipient or connection, then retry delivery."
+          ? wait.last_error === "slack_approval_ingress_restricted"
+            ? "Slack approval delivery is disabled on this deployment. Restore an approval-capable route before retrying."
+            : "The approval question could not be delivered to Slack. Fix the recipient or connection, then retry delivery."
           : wait.status === "ambiguous"
             ? "Slack approval delivery is unconfirmed. Checking for the original question."
             : "Preparing the Slack approval question.";
@@ -502,6 +508,7 @@ export class FlowProviderIntegrations {
         object(run.result).completionReason !== "needs_human"
       )
         fail("human_delivery_retry_unavailable", 409);
+      if (this.scopedSlackIngress) fail("slack_approval_ingress_restricted");
       const updated = await tx.query<Wait>(
         `UPDATE selfhost_flow_human_waits SET status='pending',claim=NULL,claim_until=NULL,last_error=NULL,updated_at=now()
         WHERE run_id=$1 AND status='failed' AND delivery IS NULL RETURNING *`,

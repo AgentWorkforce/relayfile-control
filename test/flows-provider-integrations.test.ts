@@ -39,7 +39,7 @@ const QUESTION = {
   to: "slack:@U0APPROVER",
 };
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, scopedSlackIngress = false) {
   const cp = await startControlPlane({
     runtimeEnvironment: async () => ({
       env: {
@@ -204,6 +204,7 @@ async function setup(t: TestContext) {
     ENCRYPTION_KEYRING,
     client,
     60_000,
+    scopedSlackIngress,
   );
   cp.flows.providerIntegrations = integrations;
   const enrollment = await cp.api("/api/v1/workers/enrollment-tokens", {
@@ -467,6 +468,24 @@ test("an ambiguous Slack post reconciles its message id and never posts the ques
     ).rows[0]!.status,
     "delivered",
   );
+});
+
+test("scoped Slack ingress refuses new approval questions and retries before posting", async t => {
+  const cp = await setup(t, true);
+  for (const recipient of [undefined, "slack:#approvals"]) {
+    const runId = await cp.park(recipient);
+    await cp.integrations.drain();
+    const run = await cp.api(`/api/v1/workflows/runs/${runId}`, { token: cp.tenant.memberToken });
+    assert.equal(run.body.result.humanWait.deliveryStatus, "failed");
+    assert.equal(run.body.result.humanWait.deliveryError, "slack_approval_ingress_restricted");
+    assert.match(run.body.summary, /approval delivery is disabled/);
+    const retry = await cp.api(`/api/v1/workflows/runs/${runId}/human/retry-delivery`, {
+      method: "POST", token: cp.tenant.memberToken,
+    });
+    assert.equal(retry.status, 409);
+  }
+  await cp.integrations.drain();
+  assert.equal(cp.posts(), 0);
 });
 
 test("a permanent pre-post failure is visible and only an authorized retry queues delivery", async (t) => {

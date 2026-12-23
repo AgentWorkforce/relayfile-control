@@ -195,6 +195,14 @@ HOOKDECK_WEBHOOK_SECRET or DROPBOX_APP_SECRET with this option. Use only on
 a dedicated deployment without forwarding routes. Leave existing shared
 forwarders alone. Direct GitHub and Linear webhooks are unaffected.
 
+Scoped intake cannot carry Slack approval DMs or reactions. Before enabling it,
+drain outstanding Slack approval questions and ambiguous posts, stop old
+writers and verify no workflow still needs that route. Do not enable it on
+a deployment that must offer Slack approvals. New questions fail visibly
+before posting with `slack_approval_ingress_restricted`. The delivery retry
+endpoint refuses requeue until a compatible route is restored. Existing
+ambiguous deliveries remain lookup-only.
+
 Use only public channel history and app mention scopes with message.channels
 and app_mention. Omit private channel, DM and group message scopes and events
 from the broader setup below. Limit bot membership to approved channels.
