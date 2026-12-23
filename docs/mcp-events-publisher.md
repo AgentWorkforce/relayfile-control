@@ -180,6 +180,55 @@ On the App's settings page:
 A GitHub App has one webhook URL. Repointing an App that already serves Nango
 or Cloud takes its events away from them.
 
+### Restrict Slack intake before storage
+
+For a dedicated direct Slack deployment, first verify each channel is public
+in the approved workspace. Set the same literal pairs on every ingress replica
+and every Flows-enabled process sharing its database, including standalone
+consumers. Every Flows-enabled role can claim approval deliveries. Stop old
+writers before switching policies, verify all roles agree and only then
+route traffic. Do not run mixed policies during rollout or rollback.
+This example uses synthetic IDs.
+
+```yaml
+- name: SLACK_WEBHOOK_PUBLIC_CHANNELS
+  value: "T0123456789:C0123456789,T9999999999:C9999999999"
+```
+
+Omitting this setting preserves the existing intake policy. Empty, duplicate
+or malformed lists fail startup. The filter applies to the whole deployment.
+It accepts signed public channel messages, thread replies
+and app mentions only when the signed event explicitly includes
+`channel_type: channel` and the exact team and channel pair. A C prefix
+alone does not prove visibility. A mention without that field is dropped,
+even for a listed channel. Check actual payloads before relying on mentions.
+Signed URL verification still works. Forwarding wrappers can obscure the
+upstream provider. Startup refuses any configured NANGO_WEBHOOK_SECRET,
+HOOKDECK_WEBHOOK_SECRET or DROPBOX_APP_SECRET with this option. Use only on
+a dedicated deployment without forwarding routes. Leave existing shared
+forwarders alone. Direct GitHub and Linear webhooks are unaffected.
+
+Scoped intake cannot carry Slack approval DMs or reactions. Before enabling it,
+drain outstanding Slack approval questions and ambiguous posts, stop old
+writers and verify no workflow still needs that route. Do not enable it on
+a deployment that must offer Slack approvals. New questions fail visibly
+before posting with `slack_approval_ingress_restricted`. The delivery retry
+endpoint refuses requeue until a compatible route is restored. Existing
+ambiguous deliveries remain lookup-only.
+
+Use only public channel history and app mention scopes with message.channels
+and app_mention. Omit private channel, DM and group message scopes and events
+from the broader setup below. Limit bot membership to approved channels.
+Bind the team to the intended workspace and use the corresponding connection
+and channel filters in Control. No subscription is created by this setting.
+Before opening access, send a signed synthetic event for a channel outside
+the approved pairs. Verify that the exported counter
+`relayfile_control_ingest_dropped_total{ingress="slack",reason="slack_channel_filtered"}`
+increments. The first matching drop creates the series.
+A filtered request receives HTTP 202 without a queue entry or delivery claim.
+Removing a pair affects future ingress only. Disable the matching subscription
+and reconcile existing queued events separately.
+
 ### 4. Slack app
 
 On the app's settings page (`api.slack.com/apps`):

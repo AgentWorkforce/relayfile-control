@@ -98,6 +98,12 @@ export const ConfigSchema = z.object({
   HOOKDECK_WEBHOOK_SECRET: secrets,
   DROPBOX_APP_SECRET: secrets,
   SLACK_SIGNING_SECRET: secrets,
+  // Pin pairs, never the cross-product of workspaces and channels.
+  SLACK_WEBHOOK_PUBLIC_CHANNELS: z.string().max(8192)
+    .transform(value => value.split(","))
+    .refine(pairs => pairs.every(pair => /^T[A-Z0-9]{8,31}:C[A-Z0-9]{8,31}$/.test(pair))
+      && new Set(pairs).size === pairs.length)
+    .optional(),
   LINEAR_WEBHOOK_SECRET: secrets,
 
   // §2.2 bounds.
@@ -223,6 +229,13 @@ export const ConfigSchema = z.object({
   FLOWS_INTROSPECTION_CACHE_SECONDS: int(30, 0, 30),
   FLOWS_REVOKE_OUTBOX_INTERVAL_MS: int(5_000, 100, 3_600_000),
 }).superRefine((c, ctx) => {
+  // A forwarder can relabel or wrap a Slack event arbitrarily. Require a
+  // direct-only deployment instead of trying to infer the upstream source.
+  if (c.SLACK_WEBHOOK_PUBLIC_CHANNELS &&
+    (c.NANGO_WEBHOOK_SECRET.length || c.HOOKDECK_WEBHOOK_SECRET.length || c.DROPBOX_APP_SECRET.length)) {
+    ctx.addIssue({ code: "custom", path: ["SLACK_WEBHOOK_PUBLIC_CHANNELS"],
+      message: "requires direct ingress only. Omit NANGO_WEBHOOK_SECRET, HOOKDECK_WEBHOOK_SECRET and DROPBOX_APP_SECRET" });
+  }
   // Each static shared secret authorizes a different caller; two equal values
   // would let one caller act as the other.
   const distinct = [
@@ -322,6 +335,7 @@ const SECRET_KEYS = new Set<keyof Config>([
   "HOOKDECK_WEBHOOK_SECRET",
   "DROPBOX_APP_SECRET",
   "SLACK_SIGNING_SECRET",
+  "SLACK_WEBHOOK_PUBLIC_CHANNELS",
   "LINEAR_WEBHOOK_SECRET",
   "RELAYFILE_INTERNAL_HMAC_SECRET",
   "RELAYFILE_CONTROL_ADMIN_TOKEN",

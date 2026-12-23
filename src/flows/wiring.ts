@@ -87,7 +87,8 @@ export function buildFlows(config: Config, db: Db, logger: Logger, env: NodeJS.P
   }
   const store = new FlowsStore(flowsDatabase(db), flowsKeyring(config), flowsConfig, relaycastFallback);
   const seam = { baseUrl, secret: brokerSecret };
-  store.providerIntegrations = new FlowProviderIntegrations(flowsDatabase(db), flowsKeyring(config), httpFlowProviderClient(seam), flowsConfig.queueWaitMs);
+  store.providerIntegrations = new FlowProviderIntegrations(flowsDatabase(db), flowsKeyring(config), httpFlowProviderClient(seam),
+    flowsConfig.queueWaitMs, config.SLACK_WEBHOOK_PUBLIC_CHANNELS !== undefined);
   store.cliCredentials = httpCliCredentialBroker(seam);
   store.relaycastCredentials = httpRelaycastCredentialSource(seam);
   store.relayfileCredentials = httpRelayfileCredentialBroker(seam);
