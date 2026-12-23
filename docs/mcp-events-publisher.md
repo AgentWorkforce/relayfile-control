@@ -221,7 +221,10 @@ and app_mention. Omit private channel, DM and group message scopes and events
 from the broader setup below. Limit bot membership to approved channels.
 Bind the team to the intended workspace and use the corresponding connection
 and channel filters in Control. No subscription is created by this setting.
-Verify the fixed `slack_channel_filtered` drop counter before opening access.
+Before opening access, send a signed synthetic event for a channel outside
+the approved pairs. Verify that the exported counter
+`relayfile_control_ingest_dropped_total{ingress="slack",reason="slack_channel_filtered"}`
+increments. The first matching drop creates the series.
 A filtered request receives HTTP 202 without a queue entry or delivery claim.
 Removing a pair affects future ingress only. Disable the matching subscription
 and reconcile existing queued events separately.
