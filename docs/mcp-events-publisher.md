@@ -175,7 +175,11 @@ or Cloud takes its events away from them.
 
 For a dedicated direct Slack deployment, first verify each channel is public
 in the approved workspace. Set the same literal pairs on every ingress replica
-before routing traffic. This example uses synthetic IDs.
+and every Flows-enabled process sharing its database, including standalone
+consumers. Every Flows-enabled role can claim approval deliveries. Stop old
+writers before switching policies, verify all roles agree and only then
+route traffic. Do not run mixed policies during rollout or rollback.
+This example uses synthetic IDs.
 
 ```yaml
 - name: SLACK_WEBHOOK_PUBLIC_CHANNELS
