@@ -208,13 +208,6 @@ function inSlackScope(body: unknown, pairs: readonly string[]): boolean {
     && pairs.includes(body.team_id + ":" + event.channel);
 }
 
-function slackForward(body: unknown, headers: Record<string, string | string[] | undefined>): boolean {
-  if (headers["x-slack-signature"] || headers["x-slack-request-timestamp"]) return true;
-  if (!objectRecord(body)) return false;
-  return [body, body.payload].some(value => objectRecord(value) &&
-    (value.type === "event_callback" || (typeof value.team_id === "string" && objectRecord(value.event))));
-}
-
 async function processWebhook(
   req: IncomingMessage,
   ingress: Ingress,
@@ -281,9 +274,7 @@ async function processWebhook(
   }
 
   const channels = config.SLACK_WEBHOOK_PUBLIC_CHANNELS;
-  if (channels && (ingress === "slack" ? !inSlackScope(parsed, channels) :
-    (ingress === "nango" || ingress === "hookdeck") &&
-      (providerFamily(classified.provider) === "slack" || slackForward(parsed, headers)))) {
+  if (channels && ingress === "slack" && !inSlackScope(parsed, channels)) {
     const reason = "slack_channel_filtered";
     deps.metrics.inc("ingest_dropped_total", { ingress, reason });
     deps.logger.event("ingress_dropped", { area: "ingress", requestId, ingress, reason });

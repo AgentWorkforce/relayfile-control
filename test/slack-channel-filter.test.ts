@@ -6,18 +6,26 @@ import { fixtureConfig, sign, startApp } from "./support/harness.ts";
 const route = "/api/v1/webhooks/slack";
 const pair = "T0123456789:C0123456789";
 const reason = "slack_channel_filtered";
+const direct = { NANGO_WEBHOOK_SECRET: "", HOOKDECK_WEBHOOK_SECRET: "", DROPBOX_APP_SECRET: "" };
 const dropped = { accepted: true, dropped: true, reason };
 
 test("Slack filters require unique literal team and channel pairs", () => {
   assert.equal(fixtureConfig().SLACK_WEBHOOK_PUBLIC_CHANNELS, undefined);
   for (const value of ["", " ", "*", pair + ",", pair + "," + pair, pair.toLowerCase(), pair.replace(":C", ":G"),
     pair.replace(":C", ":D"), pair.replace("T", "E"), "C0123456789", pair + ":extra", "T0123456789:general"]) {
-    assert.throws(() => fixtureConfig({ SLACK_WEBHOOK_PUBLIC_CHANNELS: value }), /SLACK_WEBHOOK_PUBLIC_CHANNELS/);
+    assert.throws(() => fixtureConfig({ ...direct, SLACK_WEBHOOK_PUBLIC_CHANNELS: value }), /SLACK_WEBHOOK_PUBLIC_CHANNELS/);
+  }
+});
+
+test("direct Slack scope cannot start with any forwarding credential", () => {
+  for (const key of Object.keys(direct)) {
+    assert.throws(() => fixtureConfig({ ...direct, [key]: "fixture", SLACK_WEBHOOK_PUBLIC_CHANNELS: pair }),
+      /requires direct ingress only/);
   }
 });
 
 test("signed Slack scope filters before storage and keeps approved messages, mentions and replies", async t => {
-  const config = fixtureConfig({ SLACK_WEBHOOK_PUBLIC_CHANNELS: pair + ",T9999999999:C9999999999", INLINE_PAYLOAD_MAX_BYTES: "1024" });
+  const config = fixtureConfig({ ...direct, SLACK_WEBHOOK_PUBLIC_CHANNELS: pair + ",T9999999999:C9999999999", INLINE_PAYLOAD_MAX_BYTES: "1024" });
   const app = await startApp({ config });
   t.after(() => app.close());
   await upsertBinding(app.db, { workspaceId: "rw_test", provider: "slack", connectionId: "sl", nativeIds: { team_id: "T0123456789" } });
@@ -44,9 +52,11 @@ test("signed Slack scope filters before storage and keeps approved messages, men
   }
   assert.equal(app.app.metrics.counter("ingest_dropped_total", { ingress: "slack", reason }), cases.length * 2);
   for (const path of ["/api/v1/webhooks/nango", "/cloud/api/v1/webhooks/hookdeck"]) {
-    for (const from of ["slack-relay", "other"]) {
-      const raw = JSON.stringify({ type: "forward", from, payload: base });
-      assert.deepEqual((await app.post(path, raw, { ...sign.nango(raw), ...sign.hookdeckLegacy(raw) })).json, dropped);
+    for (const payload of [base, { request: { headers: sign.slack("{}"), body: base } }]) {
+      const raw = JSON.stringify({ type: "forward", from: "custom", payload });
+      const result = await app.post(path, raw, { ...sign.nango(raw), ...sign.hookdeckLegacy(raw) });
+      assert.equal(result.status, 503);
+      assert.equal(result.json.error, "ingress_not_configured");
     }
   }
   assert.doesNotMatch(JSON.stringify(app.logger.events), /excluded-message/);

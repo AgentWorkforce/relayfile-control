@@ -229,6 +229,13 @@ export const ConfigSchema = z.object({
   FLOWS_INTROSPECTION_CACHE_SECONDS: int(30, 0, 30),
   FLOWS_REVOKE_OUTBOX_INTERVAL_MS: int(5_000, 100, 3_600_000),
 }).superRefine((c, ctx) => {
+  // A forwarder can relabel or wrap a Slack event arbitrarily. Require a
+  // direct-only deployment instead of trying to infer the upstream source.
+  if (c.SLACK_WEBHOOK_PUBLIC_CHANNELS &&
+    (c.NANGO_WEBHOOK_SECRET.length || c.HOOKDECK_WEBHOOK_SECRET.length || c.DROPBOX_APP_SECRET.length)) {
+    ctx.addIssue({ code: "custom", path: ["SLACK_WEBHOOK_PUBLIC_CHANNELS"],
+      message: "requires direct ingress only. Omit NANGO_WEBHOOK_SECRET, HOOKDECK_WEBHOOK_SECRET and DROPBOX_APP_SECRET" });
+  }
   // Each static shared secret authorizes a different caller; two equal values
   // would let one caller act as the other.
   const distinct = [
