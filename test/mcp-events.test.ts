@@ -38,6 +38,7 @@ const envelope = z.strictObject({
   summary: z.string().min(1),
   truncated: z.boolean().optional(),
   detail: z.record(z.string(), z.unknown()).optional(),
+  recordRef: z.strictObject({ id: z.string().max(512).optional(), url: z.string().max(4_096).optional(), path: z.string().max(4_096).optional() }).optional(),
 });
 
 function answer(body: any): FakeResponse {
@@ -98,6 +99,13 @@ type Setup = Awaited<ReturnType<typeof setup>>;
 const pull = (over: Record<string, unknown> = {}) => ({
   action: "opened", number: 5, installation: { id: 7 }, repository: { full_name: "acme/app" },
   pull_request: { number: 5, title: "Fix", updated_at: "2026-12-22T00:00:00Z" }, sender: { login: "octo" }, ...over,
+});
+const workflowRun = (run: Record<string, unknown> = {}, action = "completed") => ({
+  action, installation: { id: 7 }, repository: { id: 42, full_name: "acme/app" }, sender: { login: "octo" }, workflow: { id: 3, name: "CI" },
+  workflow_run: {
+    id: 900, workflow_id: 3, run_attempt: 1, status: "completed", conclusion: "failure", head_sha: "c".repeat(40), head_branch: "feat/x",
+    head_repository: { id: 42, full_name: "acme/app" }, updated_at: "2026-12-22T01:00:00Z", pull_requests: [], ...run,
+  },
 });
 const slackBody = (event: Record<string, unknown> = {}, over: Record<string, unknown> = {}) => ({
   type: "event_callback", team_id: "T1", api_app_id: "A1", event_id: "Ev1",
@@ -194,6 +202,40 @@ describe("MCP Events publisher: signed webhook to relay-control", () => {
     assert.deepEqual(s.control.events.map((e) => [e.name, e.sourceId, e.fields.action]).sort(), [
       ["github.branch", "github:d-branch", "created"], ["github.issue", "github:d-comment", "created"], ["github.issue", "github:d-issue", "opened"]]);
     assert.deepEqual((await s.rows(true)).map((r) => r.last_outcome.reason).sort(), ["mcp_event_not_applicable", ...Array(3).fill("mcp_event_published")]);
+    await s.done();
+  });
+
+  it("GitHub workflow runs: a completed run is published with its own work reference; other actions are not", async () => {
+    const s = await setup();
+    await github(s, workflowRun(), "workflow_run", "d-run");
+    await github(s, workflowRun(), "workflow_run", "d-run-again");
+    await github(s, workflowRun({ run_attempt: 2, conclusion: "success" }), "workflow_run", "d-rerun");
+    await github(s, workflowRun({ status: "in_progress", conclusion: null }, "in_progress"), "workflow_run", "d-started");
+    await s.drain();
+    const events = new Map(s.control.events.map((e) => [e.sourceId, e]));
+    assert.deepEqual([...events.keys()].sort(), ["github:d-rerun", "github:d-run", "github:d-run-again"]);
+    const { detail, ...event } = events.get("github:d-run")!;
+    const url = "https://github.com/acme/app/actions/runs/900/attempts/1";
+    assert.deepEqual(event, {
+      version: 2, catalogVersion: MCP_EVENT_CATALOG_VERSION, name: "github.workflow_run", provider: "github", workspaceId: "rw_a",
+      sourceId: "github:d-run", providerAccountId: "7", occurredAt: "2026-12-22T01:00:00.000Z",
+      fields: { repo: "acme/app", repositoryId: "42", event: "workflow_run", action: "completed", workflowId: "3", runId: "900", runAttempt: 1, headSha: "c".repeat(40), branch: "feat/x", headRepo: "acme/app", conclusion: "failure", url },
+      summary: "Workflow 3 run 900 attempt 1 failure in acme/app (cccccccccccc)",
+      recordRef: { id: "github:workflow-run:42:900:1", url },
+    });
+    assert.equal((detail.run as any).headSha, "c".repeat(40));
+    assert.deepEqual(events.get("github:d-run-again")!.recordRef, event.recordRef, "two deliveries, one run attempt");
+    assert.equal(events.get("github:d-rerun")!.recordRef!.id, "github:workflow-run:42:900:2");
+    assert.equal(s.files.requests.length, 4, "every action is still written to Relayfile");
+    assert.deepEqual((await s.rows(true)).map((r) => r.last_outcome.reason).sort(), ["mcp_event_not_applicable", ...Array(3).fill("mcp_event_published")]);
+    await s.done();
+  });
+
+  it("a workflow run forwarded without GitHub's event header is recognised from its body", async () => {
+    const s = await setup();
+    await nango(s, { type: "forward", from: "github-app-oauth", connectionId: "gh-a", payload: workflowRun() });
+    await s.drain();
+    assert.deepEqual(s.control.events.map((e) => e.name), ["github.workflow_run"]);
     await s.done();
   });
 
@@ -304,6 +346,38 @@ describe("MCP Events publisher: event time", () => {
     assert.deepEqual(s.control.events.map((e) => [e.sourceId, e.occurredAt]).sort(), [
       ["github:d-created", ARRIVED], ["github:d-deleted", ARRIVED],
       ["github:d-pull", "2026-12-22T00:00:00.000Z"], ["github:d-review", "2026-12-20T00:00:00.000Z"]]);
+    await s.done();
+  });
+
+  it("a deleted issue or comment carries its webhook's arrival time, not the item's old edit date", async () => {
+    const s = await setup();
+    const old = { created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" };
+    const issue = { number: 9, title: "Bug", ...old };
+    const comment = { id: 1, body: "same here", ...old };
+    const deleted = { ...base, action: "deleted" };
+    await github(s, { ...deleted, issue }, "issues", "d-issue");
+    await github(s, { ...deleted, issue, comment }, "issue_comment", "d-issue-comment");
+    await github(s, { ...deleted, issue: { ...issue, pull_request: {} }, comment }, "issue_comment", "d-pull-comment");
+    await github(s, { ...deleted, pull_request: { number: 5, title: "Fix", ...old }, comment }, "pull_request_review_comment", "d-review-comment");
+    await arrivedLongAgo(s);
+    await s.drain();
+    assert.deepEqual(s.control.events.map((e) => [e.sourceId, e.name, e.occurredAt]).sort(), [
+      ["github:d-issue", "github.issue", ARRIVED], ["github:d-issue-comment", "github.issue", ARRIVED],
+      ["github:d-pull-comment", "github.pull_request", ARRIVED], ["github:d-review-comment", "github.pull_request", ARRIVED]]);
+    await s.done();
+  });
+
+  it("the arrival time is never passed into the package, which would put it before the provider's own", async () => {
+    const s = await setup();
+    const review = { id: 1, state: "dismissed", user: { login: "octo" }, updated_at: "2026-12-21T00:00:00Z" };
+    await github(s, pull({ action: "dismissed", review }), "pull_request_review", "d-review");
+    await github(s, workflowRun({ updated_at: undefined }), "workflow_run", "d-run");
+    await arrivedLongAgo(s);
+    await s.drain();
+    const events = new Map(s.control.events.map((e) => [e.sourceId, e]));
+    assert.equal(events.get("github:d-review")!.occurredAt, "2026-12-21T00:00:00.000Z");
+    const run = events.get("github:d-run")!;
+    assert.deepEqual([run.occurredAt, run.detail.occurredAtSource], [ARRIVED, "unknown"], "the detail does not claim a time GitHub never gave");
     await s.done();
   });
 
